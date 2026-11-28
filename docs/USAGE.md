@@ -46,6 +46,7 @@ traincpp render --model M --data D [--line N] [--count K]   # samples of the dat
 | `--rank`, `--alpha` | 16, 32 | LoRA rank and alpha. The adapter scale is `alpha / rank` |
 | `--targets`, `--exclude` | all | comma separated patterns, see below |
 | `--seq-len` | 2048 | longer samples are truncated (or dropped with `--drop-long`) |
+| `--chunk-len` | auto | tokens per chunk of longer sequences, see [Long sequences](#long-sequences); `0` = whole sequences |
 | `--chat-context` | exact | how conversations become samples, see [Chat data](#chat-data) |
 | `--micro-batch` | 1 | sequences per forward/backward pass |
 | `--grad-accum` | 1 | micro-batches per optimizer step |
@@ -183,19 +184,51 @@ as they are trained: the rendered text with the target tokens in green on a term
 Batches are formed from samples of similar length and padded on the right. Padding is excluded from the
 loss. The loss is the mean over all target tokens of an optimizer step.
 
+## Long sequences
+
+A long conversation does not have to fit in memory as a whole. Set `--seq-len` to the longest sample you want
+to train in full (for example `--seq-len 32768`). Sequences longer than `--chunk-len` tokens are then
+processed one chunk at a time:
+
+1. A forward pass runs over the chunks in order. Each chunk's attention layers attend to the keys and values
+   of all earlier chunks, which are kept in a cache. Each Gated DeltaNet layer starts from the recurrent
+   state and the convolution window left by the previous chunk. The state at the start of every chunk is
+   stored.
+2. The chunks are then processed in reverse order. Each chunk is recomputed from its stored state, runs its
+   LM head and its backward pass, and passes the gradients of the keys, values and states it read back to
+   the earlier chunks.
+
+The loss and the gradients are those of the whole sequence: chunking changes memory and speed, not what is
+trained. The tests check that chunked and whole-sequence gradients agree to about `1e-4`.
+
+- `--chunk-len auto` (the default) uses whole sequences when the memory estimate of `--seq-len` fits. If it
+  does not fit, auto uses the largest power-of-two chunk (at least 64 tokens) that does. The budget is 90% of
+  Metal's recommended working set, or 75% of physical memory on the CPU. `traincpp info` shows the choice and
+  the estimate.
+- `--chunk-len N` uses chunks of `N` tokens; `--chunk-len 0` always uses whole sequences.
+- Batches no longer than one chunk run exactly as without chunking.
+- Cost: a chunked micro-batch runs one more forward pass than a whole one (about 25% more compute).
+  Chunks after the last target token are skipped.
+- Limit: the attention scores of a chunk cover all earlier positions, so that term grows with `chunk × seq-len`.
+  At very long lengths the automatic chunk gets smaller and throughput drops.
+- A warning is printed when `--seq-len` exceeds the context length the model was trained with.
+
 ## Memory
 
-`traincpp info` prints an estimate for the chosen options. Peak memory is roughly:
+`traincpp info` prints an estimate for the chosen options. With `C` the chunk length (`seq_len` without
+chunking), peak memory is roughly:
 
 - the model weights (memory-mapped, never copied)
-- the layer checkpoints: `(n_layer + 1) * n_embd * seq_len * micro_batch * 4` bytes
-- one layer's forward and backward working set; the attention layers hold `seq_len^2 * n_head * 4` bytes
+- the layer checkpoints of one chunk: `(n_layer + 1) * n_embd * C * micro_batch * 4` bytes
+- one layer's forward and backward working set; the attention layers hold `C * seq_len * n_head * 4` bytes
   of scores per sequence
 - one LM-head chunk: `n_vocab * head_chunk * 4` bytes (about 254 MB for Qwen3.5 with 256 tokens)
 - the LoRA parameters, gradients and AdamW moments: 16 bytes per parameter
+- with chunks: the keys and values of the attention layers for every position plus their gradients, and the
+  Gated DeltaNet states at every chunk start
 
-To reduce memory: lower `--seq-len` or `--micro-batch` (and raise `--grad-accum`), lower `--head-chunk`,
-or restrict `--targets`.
+To reduce memory: lower `--chunk-len` (or let `auto` choose it), `--seq-len` or `--micro-batch` (and raise
+`--grad-accum`), lower `--head-chunk`, or restrict `--targets`.
 
 ## Library
 
@@ -220,6 +253,7 @@ tc::Batcher batcher(samples, /*micro_batch*/ 2, /*max_tokens*/ 1024, /*seed*/ 42
 tc::TrainConfig tcfg;
 tcfg.max_steps = 500;
 tcfg.lr = 2e-4;
+tcfg.chunk_len = 0;                                  // 0 = whole sequences; see tc::choose_chunk_len
 tc::Trainer trainer(*model, *adapter, tcfg);
 for (int64_t s = 0; s < tcfg.max_steps; ++s) {
     const auto m = trainer.step({batcher.next(), batcher.next()});   // two micro-batches per step
@@ -233,7 +267,8 @@ Chat rendering: `Tokenizer::apply_chat(messages, tools)` renders one conversatio
 turns one JSONL line into samples.
 
 Other entry points: `Trainer::evaluate`, `Trainer::save_state` / `load_state`, `LoraAdapter::load_gguf`,
-`tc::estimate_memory`, `tc::audit_training_graph` and `tc::check_model_supported`. Errors are reported as
+`tc::estimate_memory`, `tc::choose_chunk_len`, `tc::device_memory`, `tc::audit_training_graph` and
+`tc::check_model_supported`. Errors are reported as
 `tc::Error` exceptions.
 
 ## Test models

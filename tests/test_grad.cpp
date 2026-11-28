@@ -101,9 +101,123 @@ void directional_check(Setup & s, const std::vector<tc::Batch> & batches, double
     CHECK(n_checked == 2 * (int) ad.targets().size());
 }
 
+// loss and gradients with sequences processed in chunks of chunk tokens against whole sequences
+void check_chunked(const std::string & path, tc::BackendKind backend, const std::vector<tc::Batch> & batches, int64_t chunk,
+                   double tol, tc::LoraConfig lc = {}) {
+    CAPTURE(chunk);
+    tc::TrainConfig cc;
+    cc.chunk_len = chunk;
+    Setup whole(path, backend, {}, lc);
+    Setup chunked(path, backend, cc, lc);
+    const double lw = whole.trainer->compute_gradients(batches);
+    const double lch = chunked.trainer->compute_gradients(batches);
+    const double dg = tct::rel_max_diff(all_grads(*chunked.trainer, *chunked.adapter), all_grads(*whole.trainer, *whole.adapter));
+    CAPTURE(lw);
+    CAPTURE(lch);
+    CAPTURE(dg);
+    CHECK(lch == doctest::Approx(lw).epsilon(tol));
+    CHECK(dg < tol);
+    CHECK(tct::max_abs(all_grads(*whole.trainer, *whole.adapter)) > 0.0);
+}
+
+// sequences of different lengths, right-padded as the batcher does
+tc::Batch padded_batch(const std::vector<int64_t> & lengths, int32_t n_vocab, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::vector<tc::Sample> samples;
+    int64_t T = 0;
+    for (int64_t n : lengths) {
+        tc::Sample s;
+        for (int64_t i = 0; i < n; ++i) {
+            s.tokens.push_back((int32_t) (rng() % n_vocab));
+            s.mask.push_back(i % 4 != 1);  // some positions without loss
+        }
+        T = std::max(T, n);
+        samples.push_back(std::move(s));
+    }
+    std::vector<const tc::Sample *> ptrs;
+    for (const auto & s : samples) ptrs.push_back(&s);
+    return tc::Batcher::make_batch(ptrs, T, 0);
+}
+
 }  // namespace
 
 TEST_SUITE("grad") {
+
+TEST_CASE("chunked sequences give the loss and gradients of whole sequences") {
+    const std::string path = tct::tiny_model(grad_model());
+    const auto V = (int32_t) tct::load(path)->summary().n_vocab;
+    tc::Batch b = tct::random_batch(2, 70, V, 21);
+    for (size_t i = 0; i < b.labels.size(); i += 3) b.labels[i] = -1;
+    // > 64 tokens per chunk exercises the delta net backward checkpoints inside a chunk
+    for (int64_t chunk : {3, 16, 33, 64, 69}) {
+        check_chunked(path, tc::BackendKind::CPU, {b}, chunk, 1e-4);
+    }
+    // chunks shorter than the convolution window (conv_kernel - 1 = 3 tokens)
+    const tc::Batch shorter = tct::random_batch(2, 9, V, 22);
+    for (int64_t chunk : {1, 2}) {
+        check_chunked(path, tc::BackendKind::CPU, {shorter}, chunk, 1e-4);
+    }
+}
+
+TEST_CASE("chunked sequences: fused tensors, 8 layers, padding, accumulation over micro-batches") {
+    TinyModelOptions o = grad_model();
+    o.fused_attn_qkv = true;
+    o.fused_ssm = true;
+    o.n_layer = 8;
+    const std::string path = tct::tiny_model(o);
+    const auto V = (int32_t) tct::load(path)->summary().n_vocab;
+    // the last chunks of the padded batch have no target; the second micro-batch has a single chunk
+    const std::vector<tc::Batch> batches = {padded_batch({50, 23, 31}, V, 23), tct::random_batch(1, 9, V, 24)};
+    for (int64_t chunk : {10, 20}) {
+        check_chunked(path, tc::BackendKind::CPU, batches, chunk, 1e-4);
+    }
+}
+
+TEST_CASE("chunked sequences with targets in upper layers only") {
+    TinyModelOptions o = grad_model();
+    o.n_layer = 8;
+    const std::string path = tct::tiny_model(o);
+    const auto V = (int32_t) tct::load(path)->summary().n_vocab;
+    tc::LoraConfig lc;
+    lc.targets = {"blk.5.*", "blk.7.ffn_*"};
+    check_chunked(path, tc::BackendKind::CPU, {tct::random_batch(2, 30, V, 25)}, 7, 1e-4, lc);
+}
+
+TEST_CASE("chunked sequences with quantized base weights") {
+    TinyModelOptions o = grad_model();
+    o.weight_type = GGML_TYPE_Q4_K;
+    const std::string path = tct::tiny_model(o);
+    const auto V = (int32_t) tct::load(path)->summary().n_vocab;
+    check_chunked(path, tc::BackendKind::CPU, {tct::random_batch(2, 40, V, 26)}, 12, 1e-4);
+}
+
+TEST_CASE("finite differences with chunked sequences") {
+    tc::TrainConfig cfg;
+    cfg.chunk_len = 5;
+    Setup s(tct::tiny_model(grad_model()), tc::BackendKind::CPU, cfg);
+    const auto V = (int32_t) s.model->summary().n_vocab;
+    directional_check(s, {tct::random_batch(2, 17, V, 27)}, 2e-2);
+}
+
+TEST_CASE("metal: chunked sequences match whole sequences") {
+    if (!tct::have_metal() || getenv("TRAINCPP_TEST_NO_METAL")) {
+        return;
+    }
+    for (int n_head : {2, 8}) {
+        CAPTURE(n_head);
+        TinyModelOptions o = grad_model();
+        o.n_head = n_head;
+        o.n_head_kv = n_head / 2 > 1 ? 2 : 1;
+        const std::string path = tct::tiny_model(o);
+        const auto V = (int32_t) tct::load(path)->summary().n_vocab;
+        tc::Batch b = tct::random_batch(2, 70, V, 28);
+        for (size_t i = 0; i < b.labels.size(); i += 5) b.labels[i] = -1;
+        // Metal stages the base matmuls in half precision, whose rounding depends on the batch shape
+        for (int64_t chunk : {2, 24, 65}) {
+            check_chunked(path, tc::BackendKind::Metal, {b}, chunk, 3e-3);
+        }
+    }
+}
 
 TEST_CASE("finite differences of every LoRA target, f32 model") {
     Setup s(tct::tiny_model(grad_model()), tc::BackendKind::CPU);

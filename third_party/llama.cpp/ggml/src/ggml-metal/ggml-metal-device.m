@@ -2092,7 +2092,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     ggml_metal_rows_f32(op->src[0]) && ggml_metal_rows_f32(op->src[1]) &&
                     ggml_metal_rows_f32(op->src[2]) && ggml_metal_rows_f32(op->src[6]) &&
                     op->src[3]->type == GGML_TYPE_F32 && op->src[4]->type == GGML_TYPE_F32 &&
-                    op->src[5]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[5]);
+                    op->src[5]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[5]) &&
+                    (op->src[7] == NULL || (op->src[7]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[7])));
             }
         case GGML_OP_RMS_NORM_BACK:
         case GGML_OP_SIGMOID_BACK:

@@ -1,6 +1,6 @@
 # end-to-end test of the command line tools:
-# make a tiny model, train with checkpoints, resume from a checkpoint, evaluate, then train on tool calling data with
-# the Qwen3.5 chat template and render it
+# make a tiny model, train with checkpoints, resume from a checkpoint, evaluate (also in chunks), then train on tool
+# calling data with the Qwen3.5 chat template (whole and in chunks) and render it
 #
 # cmake -DMAKE_TINY=<exe> -DTRAINCPP=<exe> -DDATA=<jsonl> -DAGENTIC_DATA=<jsonl> -DQWEN35_TEMPLATE=<jinja> -DWORK=<dir>
 #       -P cli_test.cmake
@@ -73,6 +73,20 @@ if (NOT adapter_loss LESS base_loss)
     message(FATAL_ERROR "training did not lower the loss (${base_loss} -> ${adapter_loss})")
 endif()
 
+# evaluation in chunks of 16 tokens gives the loss of whole sequences
+run_step("eval chunked" "${TRAINCPP}" eval --model "${MODEL}" --data "${DATA}" --adapter "${WORK}/full.gguf"
+         --backend cpu --threads 2 --cache-dir none --chunk-len 16)
+string(FIND "${LAST_OUTPUT}" "processed in chunks of 16 tokens" pos)
+if (pos EQUAL -1)
+    message(FATAL_ERROR "eval did not report its chunks:\n${LAST_OUTPUT}")
+endif()
+string(REGEX MATCH "loss[ =:]+([0-9.]+)" _ "${LAST_OUTPUT}")
+string(SUBSTRING "${CMAKE_MATCH_1}" 0 5 chunked_prefix)
+string(SUBSTRING "${adapter_loss}" 0 5 adapter_prefix)
+if (NOT chunked_prefix STREQUAL adapter_prefix)
+    message(FATAL_ERROR "chunked eval loss ${CMAKE_MATCH_1} differs from ${adapter_loss}")
+endif()
+
 # bad input fails with a message
 execute_process(COMMAND "${TRAINCPP}" train --model "${MODEL}" --data "${WORK}/missing.jsonl" --out "${WORK}/x.gguf"
                         --backend cpu --steps 1 RESULT_VARIABLE rc ERROR_VARIABLE err OUTPUT_QUIET)
@@ -97,4 +111,13 @@ require_file("${WORK}/tools.gguf")
 string(REGEX MATCH "data [^\n]*: ([0-9]+) samples" _ "${LAST_OUTPUT}")
 if (NOT CMAKE_MATCH_1 EQUAL 5)
     message(FATAL_ERROR "expected 5 samples from the tool calling data:\n${LAST_OUTPUT}")
+endif()
+
+# the same long samples in chunks of 128 tokens
+run_step("train tools chunked" "${TRAINCPP}" train --model "${QMODEL}" --data "${AGENTIC_DATA}" --out "${WORK}/tools-chunked.gguf"
+         --backend cpu --threads 2 --rank 4 --seq-len 1536 --steps 2 --cache-dir none --chunk-len 128)
+require_file("${WORK}/tools-chunked.gguf")
+string(FIND "${LAST_OUTPUT}" "processed in chunks of 128 tokens (up to 12 chunks)" pos)
+if (pos EQUAL -1)
+    message(FATAL_ERROR "train did not report its chunks:\n${LAST_OUTPUT}")
 endif()

@@ -27,6 +27,9 @@ as llama-server renders it. Chat data trains on every assistant turn, including 
 so agent traces with tool definitions, tool calls and tool results train as they run at inference.
 `traincpp render` shows exactly which tokens a sample trains on.
 
+Sequences too long to fit in memory are trained in chunks, with exact gradients. Keys, values and recurrent
+states are carried between chunks, and the chunk length is chosen from the device memory (`--chunk-len`).
+
 - [docs/USAGE.md](docs/USAGE.md): CLI, data formats, LoRA targets, memory, library API
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how a training step runs, the ggml patch set, the tests
 - [docs/PLAN.md](docs/PLAN.md): design and milestones

@@ -223,6 +223,57 @@ TEST_CASE("evaluate matches the training loss") {
     CHECK(lt == doctest::Approx(em.loss).epsilon(1e-5));
 }
 
+TEST_CASE("evaluate with chunked sequences matches whole sequences") {
+    auto model = tct::load(tct::tiny_model(untied()));
+    auto ad = tc::LoraAdapter::create(*model, small_lora());
+    tct::randomize_adapter(*ad, 0.05f, 7);
+    tc::TrainConfig cc;
+    cc.chunk_len = 6;
+    tc::Trainer whole(*model, *ad, {});
+    tc::Trainer chunked(*model, *ad, cc);
+    const auto V = (int32_t) model->summary().n_vocab;
+    // 1, 2 and 5 chunks: evaluation keeps two alternating recurrent states
+    const std::vector<tc::Batch> bs = {tct::random_batch(2, 5, V, 8), tct::random_batch(1, 9, V, 9), tct::random_batch(2, 29, V, 10)};
+    const auto ew = whole.evaluate(bs);
+    const auto ec = chunked.evaluate(bs);
+    CHECK(ec.n_targets == ew.n_targets);
+    CHECK(ec.loss == doctest::Approx(ew.loss).epsilon(1e-5));
+    CHECK(chunked.compute_gradients(bs) == doctest::Approx(ew.loss).epsilon(1e-5));
+}
+
+TEST_CASE("training with chunked sequences follows training with whole sequences") {
+    for (auto backend : tct::test_backends()) {
+        const std::string backend_name = tc::backend_kind_name(backend);
+        CAPTURE(backend_name);
+        auto model = tct::load(tct::tiny_model(untied()), backend);
+        auto ad_w = tc::LoraAdapter::create(*model, small_lora());
+        auto ad_c = tc::LoraAdapter::create(*model, small_lora());
+        tct::set_params(*ad_c, tct::get_params(*ad_w));
+        tc::TrainConfig cfg;
+        cfg.lr = 1e-2;
+        cfg.max_steps = 10;
+        cfg.schedule = tc::LrSchedule::Constant;
+        tc::Trainer tw(*model, *ad_w, cfg);
+        cfg.chunk_len = 7;
+        tc::Trainer tc_(*model, *ad_c, cfg);
+        const auto b = tct::random_batch(2, 30, (int32_t) model->summary().n_vocab, 22);
+        const double first = tw.evaluate({b}).loss;
+        double lw = 0.0, lc = 0.0;
+        for (int i = 0; i < 10; ++i) {
+            lw = tw.step({b}).loss;
+            lc = tc_.step({b}).loss;
+        }
+        MESSAGE("loss " << first << " -> whole " << lw << ", chunked " << lc);
+        CHECK(lw < 0.8 * first);
+        CHECK(lc == doctest::Approx(lw).epsilon(backend == tc::BackendKind::CPU ? 1e-3 : 2e-2));
+        // Adam moves every parameter by about lr whatever the size of its gradient, so the half precision staging of
+        // Metal's matmuls (which depends on the batch shape) can flip the step of parameters with tiny gradients
+        if (backend == tc::BackendKind::CPU) {
+            CHECK(tct::rel_max_diff(tct::get_params(*ad_c), tct::get_params(*ad_w)) < 1e-3);
+        }
+    }
+}
+
 TEST_CASE("the loss is the mean cross entropy over the labelled tokens") {
     for (auto backend : tct::test_backends()) {
         const std::string backend_name = tc::backend_kind_name(backend);

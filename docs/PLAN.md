@@ -245,6 +245,10 @@ estimator warns about it.
 - With per-layer recompute, only one layer's `[T, T, n_h]` scores are alive at a time. At T=4096 on 9B
   that is about 1 GB.
 - v1 caps the default `max_seq_len` at 4096. A flash-attention backward kernel is a v1.1 item.
+- Longer sequences are processed in chunks (`--chunk-len`, see USAGE "Long sequences"). The scores of a
+  chunk are `[T_past + C, C, n_h]`, so memory is bounded by the chunk instead of `T²`. The keys/values and
+  DeltaNet states carried between chunks get exact gradients, through the state gradients of
+  `GATED_DELTA_NET_BACK`.
 
 **Optimizer / schedule**
 - AdamW with β1/β2/eps/weight-decay configurable. The defaults are lr 2e-4, wd 0, β=(0.9, 0.999).
@@ -512,6 +516,7 @@ traincpp eval  --model m.gguf --adapter adapter.gguf --data eval.jsonl
 | M6 ✓ | Data + CLI | JSONL formats, chat masking, dataset cache, bucketing, eval loop, checkpoint/resume, `traincpp` CLI, memory estimator |
 | M7 | Real-model validation & perf | Fine-tune Qwen3.5-0.8B/2B/4B (Q4_K_M, Q8_0) on a small dataset and compare loss curves with mlx-lm LoRA; profile and tune P1/P5 kernels; docs. (Real runs happen only when you ask.) |
 | M8 | Golden fixtures (can run in parallel with M3–M4) | `scripts/ref` + fixtures + tests |
+| M9 ✓ | Long sequences | chunked forward/backward with carried keys/values and DeltaNet states, exact gradients (state gradients in `GATED_DELTA_NET_BACK`, CPU and Metal), automatic chunk length from the device memory, `--chunk-len` |
 
 Deferred to v1.1+: sample packing with state resets, flash-attention backward, chunked GDN backward,
 LoRA dropout, DoRA/rsLoRA variants, PEFT safetensors export (needs the inverse value-head permutation),

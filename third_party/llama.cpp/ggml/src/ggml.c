@@ -6500,7 +6500,9 @@ struct ggml_tensor * ggml_gated_delta_net_back(
         struct ggml_tensor  * beta,
         struct ggml_tensor  * state,
         struct ggml_tensor  * grad,
-        int                   n_chunk) {
+        struct ggml_tensor  * grad_state,
+        int                   n_chunk,
+        bool                  need_dstate) {
     const int64_t S_v      = v->ne[0];
     const int64_t H_v      = v->ne[1];
     const int64_t n_tokens = v->ne[2];
@@ -6516,15 +6518,18 @@ struct ggml_tensor * ggml_gated_delta_net_back(
     GGML_ASSERT(beta->ne[0] == 1 && beta->ne[1] == H_v && beta->ne[2] == n_tokens && beta->ne[3] == n_seqs);
     GGML_ASSERT(state->ne[0] == S_v && state->ne[1] == S_v && state->ne[2] == H_v && state->ne[3] == n_seqs);
     GGML_ASSERT(ggml_are_same_shape(grad, v));
+    GGML_ASSERT(grad_state == NULL || (grad_state->type == GGML_TYPE_F32 && ggml_are_same_shape(grad_state, state) && ggml_is_contiguous(grad_state)));
     GGML_ASSERT(n_chunk > 0);
 
     const int64_t n_qk = ggml_nelements(q);
     const int64_t n_v  = ggml_nelements(v);
     const int64_t n_g  = H_v * n_tokens * n_seqs;
+    const int64_t n_s  = need_dstate ? ggml_nelements(state) : 0;
 
-    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2*n_qk + n_v + 2*n_g);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2*n_qk + n_v + 2*n_g + n_s);
 
     ggml_set_op_params_i32(result, 0, n_chunk);
+    ggml_set_op_params_i32(result, 1, need_dstate ? 1 : 0);
 
     result->op     = GGML_OP_GATED_DELTA_NET_BACK;
     result->src[0] = q;
@@ -6534,6 +6539,7 @@ struct ggml_tensor * ggml_gated_delta_net_back(
     result->src[4] = beta;
     result->src[5] = state;
     result->src[6] = grad;
+    result->src[7] = grad_state;
 
     return result;
 }
@@ -7595,33 +7601,41 @@ static void ggml_compute_backward(
 
             GGML_ASSERT(tensor->src[6] == NULL && "backward pass for gated_delta_net replay not implemented");
             GGML_ASSERT(src3->ne[0] == 1 && "backward pass for gated_delta_net vector gate not implemented");
-            GGML_ASSERT(!src5_needs_grads && "backward pass for gated_delta_net initial state not implemented");
+            GGML_ASSERT(ggml_get_op_params_i32(tensor, 0) == 1 && "backward pass for gated_delta_net state snapshots not implemented");
 
-            if (src0_needs_grads || src1_needs_grads || src2_needs_grads || src3_needs_grads || src4_needs_grads) {
+            if (src0_needs_grads || src1_needs_grads || src2_needs_grads || src3_needs_grads || src4_needs_grads || src5_needs_grads) {
                 const int64_t S_v      = src2->ne[0];
                 const int64_t H_v      = src2->ne[1];
                 const int64_t n_tokens = src2->ne[2];
                 const int64_t n_seqs   = src2->ne[3];
 
-                // gradient of the attention part of the packed output, the final state is not differentiated
+                GGML_ASSERT(ggml_is_contiguous(grad));
+
+                // gradients of the two parts of the packed output: attention scores, then the final state
+                // the final state part is zero when the graph does not use the final state
                 struct ggml_tensor * grad_attn = ggml_view_4d(ctx, grad, S_v, H_v, n_tokens, n_seqs,
                         ggml_row_size(grad->type, S_v),
                         ggml_row_size(grad->type, S_v*H_v),
                         ggml_row_size(grad->type, S_v*H_v*n_tokens), 0);
+                struct ggml_tensor * grad_state = ggml_view_4d(ctx, grad, S_v, S_v, H_v, n_seqs,
+                        ggml_row_size(grad->type, S_v),
+                        ggml_row_size(grad->type, S_v*S_v),
+                        ggml_row_size(grad->type, S_v*S_v*H_v),
+                        ggml_row_size(grad->type, S_v*H_v*n_tokens*n_seqs));
 
-                struct ggml_tensor * back = ggml_gated_delta_net_back(ctx, src0, src1, src2, src3, src4, src5, grad_attn, 64);
+                struct ggml_tensor * back = ggml_gated_delta_net_back(ctx, src0, src1, src2, src3, src4, src5, grad_attn, grad_state, 64, src5_needs_grads);
 
                 const size_t es   = ggml_element_size(back);
                 const size_t n_qk = ggml_nelements(src0);
                 const size_t n_v  = ggml_nelements(src2);
                 const size_t n_g  = H_v*n_tokens*n_seqs;
 
-                struct ggml_tensor * srcs[5]    = { src0, src1, src2, src3, src4 };
-                const size_t         isrcs[5]   = { isrc0, isrc1, isrc2, isrc3, isrc4 };
-                const bool           needed[5]  = { src0_needs_grads, src1_needs_grads, src2_needs_grads, src3_needs_grads, src4_needs_grads };
-                const size_t         offsets[5] = { 0, n_qk, 2*n_qk, 2*n_qk + n_v, 2*n_qk + n_v + n_g };
+                struct ggml_tensor * srcs[6]    = { src0, src1, src2, src3, src4, src5 };
+                const size_t         isrcs[6]   = { isrc0, isrc1, isrc2, isrc3, isrc4, isrc5 };
+                const bool           needed[6]  = { src0_needs_grads, src1_needs_grads, src2_needs_grads, src3_needs_grads, src4_needs_grads, src5_needs_grads };
+                const size_t         offsets[6] = { 0, n_qk, 2*n_qk, 2*n_qk + n_v, 2*n_qk + n_v + n_g, 2*n_qk + n_v + 2*n_g };
 
-                for (int j = 0; j < 5; ++j) {
+                for (int j = 0; j < 6; ++j) {
                     if (!needed[j]) {
                         continue;
                     }

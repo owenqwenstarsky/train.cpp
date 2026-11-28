@@ -113,6 +113,7 @@ int ggml_metal_op_train_gdn_back(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * be = op->src[4];
     const ggml_tensor * st = op->src[5];
     const ggml_tensor * gr = op->src[6];
+    const ggml_tensor * gs = op->src[7];
 
     ggml_metal_kargs_gated_delta_net_back args = {
         /*.S      =*/ (int32_t) S,
@@ -123,6 +124,8 @@ int ggml_metal_op_train_gdn_back(ggml_metal_op_t ctx, int idx) {
         /*.C      =*/ (int32_t) C,
         /*.n_ck   =*/ (int32_t) n_ck,
         /*.direct =*/ H_k == H_v ? 1 : 0,
+        /*.has_gs =*/ gs ? 1 : 0,
+        /*.need_ds =*/ ggml_get_op_params_i32(op, 1) != 0 ? 1 : 0,
         q->nb[1],  q->nb[2],  q->nb[3],
         k->nb[1],  k->nb[2],  k->nb[3],
         v->nb[1],  v->nb[2],  v->nb[3],
@@ -158,8 +161,9 @@ int ggml_metal_op_train_gdn_back(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(be), 5);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(st), 6);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gr), 7);
-    ggml_metal_encoder_set_buffer  (enc, bid_dst, 8);
-    ggml_metal_encoder_set_buffer  (enc, bid_tmp, 9);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gs ? gs : gr), 8);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst, 9);
+    ggml_metal_encoder_set_buffer  (enc, bid_tmp, 10);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
     ggml_metal_encoder_dispatch_threadgroups(enc, H_v, NS, 1, nth, 1, 1);
 

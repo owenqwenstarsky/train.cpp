@@ -318,8 +318,84 @@ TEST_CASE("gated_delta_net_back") {
             ggml_tensor * be = g.f32({1, c.H_v, c.T, c.NS}, 0.0f, 1.0f);
             ggml_tensor * st = g.f32({c.S, c.S, c.H_v, c.NS}, -0.1f, 0.1f);
             ggml_tensor * gr = g.f32({c.S, c.H_v, c.T, c.NS});
-            return ggml_gated_delta_net_back(g.ctx, q, k, v, gt, be, st, gr, c.n_chunk);
+            return ggml_gated_delta_net_back(g.ctx, q, k, v, gt, be, st, gr, nullptr, c.n_chunk, false);
         }, 1e-4);
+    }
+}
+
+// L = <o, go> + <S_final, gs>: the backward with the final state gradient gs against finite differences of L in
+// every input, including the initial state
+TEST_CASE("gated_delta_net_back with state gradients") {
+    const int64_t S = 64, H_k = 1, H_v = 2, T = 37, NS = 2;
+    const int n_chunk = 16;
+    const int64_t n_qk = S * H_k * T * NS, n_v = S * H_v * T * NS, n_g = H_v * T * NS, n_s = S * S * H_v * NS;
+
+    struct In {
+        ggml_tensor * t[6];  // q, k, v, g, beta, s0
+        ggml_tensor * go;
+        ggml_tensor * gs;
+    };
+    // the inputs are created in the same order in every graph so that they get the same values
+    auto make = [&](OpGraph & g) {
+        const float qs = 1.0f / std::sqrt((float) S);
+        In in;
+        in.t[0] = g.f32({S, H_k, T, NS}, -qs, qs);
+        in.t[1] = g.f32({S, H_k, T, NS}, -qs, qs);
+        in.t[2] = g.f32({S, H_v, T, NS});
+        in.t[3] = g.f32({1, H_v, T, NS}, -0.5f, 0.0f);
+        in.t[4] = g.f32({1, H_v, T, NS}, 0.0f, 1.0f);
+        in.t[5] = g.f32({S, S, H_v, NS}, -0.1f, 0.1f);
+        in.go   = g.f32({S, H_v, T, NS});
+        in.gs   = g.f32({S, S, H_v, NS});
+        return in;
+    };
+
+    const Build back = [&](OpGraph & g) {
+        In in = make(g);
+        return ggml_gated_delta_net_back(g.ctx, in.t[0], in.t[1], in.t[2], in.t[3], in.t[4], in.t[5], in.go, in.gs, n_chunk, true);
+    };
+    const auto grad = run_and_compare(back, 1e-4);
+    REQUIRE((int64_t) grad.size() == 2 * n_qk + n_v + 2 * n_g + n_s);
+
+    const int64_t offs[6] = {0, n_qk, 2 * n_qk, 2 * n_qk + n_v, 2 * n_qk + n_v + n_g, 2 * n_qk + n_v + 2 * n_g};
+    const int64_t lens[6] = {n_qk, n_qk, n_v, n_g, n_g, n_s};
+    const char *  names[6] = {"q", "k", "v", "g", "beta", "state"};
+    for (int j = 0; j < 6; ++j) {
+        CAPTURE(names[j]);
+        // L with input j moved by h along a random direction (the last tensor created, so the inputs keep their values)
+        auto loss_at = [&](float h) {
+            const auto r = run(tc::BackendKind::CPU, [&](OpGraph & g) {
+                In in = make(g);
+                ggml_tensor * dir = g.f32({in.t[j]->ne[0], in.t[j]->ne[1], in.t[j]->ne[2], in.t[j]->ne[3]});
+                ggml_tensor * x[6];
+                for (int i = 0; i < 6; ++i) x[i] = in.t[i];
+                x[j] = ggml_add(g.ctx, in.t[j], ggml_scale(g.ctx, dir, h));
+                ggml_tensor * res = ggml_gated_delta_net_ext(g.ctx, x[0], x[1], x[2], x[3], x[4], x[5], nullptr, nullptr, nullptr,
+                                                             nullptr, false);
+                const size_t es = sizeof(float);
+                ggml_tensor * o  = ggml_view_4d(g.ctx, res, S, H_v, T, NS, es * S, es * S * H_v, es * S * H_v * T, 0);
+                ggml_tensor * sf = ggml_view_4d(g.ctx, res, S, S, H_v, NS, es * S, es * S * S, es * S * S * H_v, es * n_v);
+                return ggml_add(g.ctx, ggml_sum(g.ctx, ggml_mul(g.ctx, o, in.go)), ggml_sum(g.ctx, ggml_mul(g.ctx, sf, in.gs)));
+            });
+            REQUIRE(r.size() == 1);
+            return (double) r[0];
+        };
+        // the direction as created in loss_at
+        const auto dir = run(tc::BackendKind::CPU, [&](OpGraph & g) {
+            In in = make(g);
+            return g.f32({in.t[j]->ne[0], in.t[j]->ne[1], in.t[j]->ne[2], in.t[j]->ne[3]});
+        });
+        REQUIRE((int64_t) dir.size() == lens[j]);
+        double gd = 0.0;
+        for (int64_t i = 0; i < lens[j]; ++i) gd += (double) grad[offs[j] + i] * dir[i];
+
+        const float h = 1e-2f;
+        const double f1 = (loss_at(h) - loss_at(-h)) / (2.0 * h);
+        const double f2 = (loss_at(h / 2) - loss_at(-h / 2)) / h;
+        const double fd = (4.0 * f2 - f1) / 3.0;
+        CAPTURE(gd);
+        CAPTURE(fd);
+        CHECK(std::fabs(fd - gd) <= 1e-2 * std::fabs(gd) + 3e-4);
     }
 }
 

@@ -64,6 +64,8 @@ const Flag k_flags[] = {
     {"weight-decay", "X", "AdamW weight decay (default 0)"},
     {"grad-clip", "X", "global gradient norm clip, 0 disables (default 1)"},
     {"head-chunk", "N", "tokens per LM head chunk (default 256)"},
+    {"chunk-len", "N", "tokens per chunk of longer sequences, which are processed chunk by chunk with exact gradients; "
+                       "auto = the largest chunk whose memory estimate fits the device, 0 = whole sequences (default auto)"},
     {"seed", "N", "seed for the LoRA init and the data order (default 42)"},
     {"no-shuffle", nullptr, "keep the data order"},
     {"drop-long", nullptr, "drop sequences longer than seq-len instead of truncating them"},
@@ -349,10 +351,54 @@ int32_t pad_token(const tc::Tokenizer & tok) {
     return tok.eos() >= 0 ? tok.eos() : 0;
 }
 
+// memory the automatic chunk length plans for: Metal's recommended working set already leaves room for the system,
+// the physical memory of a CPU run does not
+size_t memory_budget(const tc::BaseModel & model) {
+    const double share = model.backend() == tc::BackendKind::Metal ? 0.9 : 0.75;
+    return (size_t) ((double) tc::device_memory(model) * share);
+}
+
+// --chunk-len: tokens per chunk, 0 for whole sequences
+int64_t chunk_len(const Options & o, const tc::BaseModel & model, const tc::LoraConfig & lcfg, int64_t micro, int64_t seq_len,
+                  int64_t head_chunk) {
+    if (o.str("chunk-len", "auto") != "auto") {
+        const int64_t n = o.integer("chunk-len", 0);
+        if (n < 0) {
+            throw tc::Error("--chunk-len must be auto, 0 or positive");
+        }
+        return n < seq_len ? n : 0;
+    }
+    const size_t budget = memory_budget(model);
+    const int64_t c = tc::choose_chunk_len(model, lcfg, micro, seq_len, head_chunk, budget);
+    const auto e = tc::estimate_memory(model, lcfg, micro, seq_len, head_chunk, c);
+    if (e.total() > budget) {
+        fprintf(stderr,
+                "warning: the estimated peak memory (%s) exceeds the memory budget (%s) even with chunks of %lld tokens; "
+                "lower --seq-len, --micro-batch or --head-chunk, or restrict --targets\n",
+                fmt_bytes((double) e.total()).c_str(), fmt_bytes((double) budget).c_str(), (long long) c);
+    }
+    return c < seq_len ? c : 0;
+}
+
+void print_chunking(int64_t chunk, int64_t seq_len) {
+    if (chunk > 0) {
+        printf("sequences longer than %lld tokens are processed in chunks of %lld tokens (up to %lld chunks)\n",
+               (long long) chunk, (long long) chunk, (long long) ((seq_len + chunk - 1) / chunk));
+    }
+}
+
+void warn_context(const tc::BaseModel & model, int64_t seq_len) {
+    const int64_t n_ctx = model.summary().n_ctx_train;
+    if (n_ctx > 0 && seq_len > n_ctx) {
+        fprintf(stderr, "warning: --seq-len %lld is longer than the context the model was trained on (%lld tokens)\n",
+                (long long) seq_len, (long long) n_ctx);
+    }
+}
+
 void print_usage() {
     printf("usage: traincpp <command> [options]\n\n"
            "commands:\n"
-           "  info   --model M [--targets ...] [--rank R] [--seq-len N] [--micro-batch B]\n"
+           "  info   --model M [--targets ...] [--rank R] [--seq-len N] [--micro-batch B] [--chunk-len N]\n"
            "  audit  --model M [--backend metal|cpu] [--targets ...] [--seq-len N] [--micro-batch B]\n"
            "  train  --model M --data D --out A [options]\n"
            "  eval   --model M --data D [--adapter A]\n"
@@ -409,16 +455,25 @@ int cmd_info(const Options & o) {
         printf("  %-28s x%d\n", n.c_str(), c);
     }
 
-    const int64_t mb  = o.integer("micro-batch", 1);
-    const int64_t seq = o.integer("seq-len", 2048);
-    const auto e = tc::estimate_memory(*model, cfg, mb, seq, o.integer("head-chunk", 256));
-    printf("memory estimate (rank %d, micro-batch %lld, seq-len %lld):\n", cfg.rank, (long long) mb, (long long) seq);
+    const int64_t mb    = o.integer("micro-batch", 1);
+    const int64_t seq   = o.integer("seq-len", 2048);
+    const int64_t hc    = o.integer("head-chunk", 256);
+    warn_context(*model, seq);
+    const int64_t chunk = chunk_len(o, *model, cfg, mb, seq, hc);
+    const auto e = tc::estimate_memory(*model, cfg, mb, seq, hc, chunk);
+    printf("memory estimate (rank %d, micro-batch %lld, seq-len %lld, %s):\n", cfg.rank, (long long) mb, (long long) seq,
+           chunk > 0 ? ("chunks of " + std::to_string(chunk) + " tokens").c_str() : "whole sequences");
     printf("  weights      %s\n", fmt_bytes((double) e.weights).c_str());
     printf("  lora+adamw   %s\n", fmt_bytes((double) e.lora).c_str());
     printf("  checkpoints  %s\n", fmt_bytes((double) e.checkpoints).c_str());
     printf("  layer work   %s\n", fmt_bytes((double) e.layer_work).c_str());
     printf("  head work    %s\n", fmt_bytes((double) e.head_work).c_str());
+    if (chunk > 0) {
+        printf("  carried      %s\n", fmt_bytes((double) e.carried).c_str());
+    }
     printf("  total        %s\n", fmt_bytes((double) e.total()).c_str());
+    printf("  budget       %s (%s device memory)\n", fmt_bytes((double) memory_budget(*model)).c_str(),
+           tc::backend_kind_name(model->backend()));
     return 0;
 }
 
@@ -459,10 +514,18 @@ int cmd_eval(const Options & o) {
         c.targets = {"blk.0.ffn_down.weight"};
         adapter = tc::LoraAdapter::create(*model, c);
     }
+    const int64_t micro   = o.integer("micro-batch", 1);
+    const int64_t seq_len = o.integer("seq-len", 2048);
+    if (micro <= 0 || seq_len <= 0) {
+        throw tc::Error("--seq-len and --micro-batch must be positive");
+    }
+    warn_context(*model, seq_len);
     tc::TrainConfig tcfg;
     tcfg.head_chunk = o.integer("head-chunk", 256);
+    tcfg.chunk_len  = chunk_len(o, *model, adapter->config(), micro, seq_len, tcfg.head_chunk);
+    print_chunking(tcfg.chunk_len, seq_len);
     tc::Trainer trainer(*model, *adapter, tcfg);
-    const auto batches = sequential_batches(samples, o.integer("micro-batch", 1), o.integer("seq-len", 2048), pad_token(*tok));
+    const auto batches = sequential_batches(samples, micro, seq_len, pad_token(*tok));
     const auto em = trainer.evaluate(batches);
     printf("eval loss %.6f  ppl %.4f  (%lld target tokens)\n", em.loss, std::exp(em.loss), (long long) em.n_targets);
     return 0;
@@ -506,7 +569,6 @@ int cmd_train(const Options & o) {
     tcfg.weight_decay = o.number("weight-decay", 0.0);
     tcfg.grad_clip    = o.number("grad-clip", 1.0);
     tcfg.head_chunk   = o.integer("head-chunk", 256);
-    tc::Trainer trainer(*model, *adapter, tcfg);
 
     const int64_t seq_len    = o.integer("seq-len", 2048);
     const int64_t micro      = o.integer("micro-batch", 1);
@@ -517,6 +579,9 @@ int cmd_train(const Options & o) {
     if (accum <= 0 || micro <= 0 || seq_len <= 0) {
         throw tc::Error("--seq-len, --micro-batch and --grad-accum must be positive");
     }
+    warn_context(*model, seq_len);
+    tcfg.chunk_len = chunk_len(o, *model, lcfg, micro, seq_len, tcfg.head_chunk);
+    tc::Trainer trainer(*model, *adapter, tcfg);
     const fs::path ckpt_dir = o.str("checkpoint-dir", "");
     if (save_every > 0 && ckpt_dir.empty()) {
         throw tc::Error("--save-every needs --checkpoint-dir");
@@ -537,10 +602,11 @@ int cmd_train(const Options & o) {
         throw tc::Error("cannot open metrics file '" + metrics_path + "'");
     }
 
-    const auto mem = tc::estimate_memory(*model, lcfg, micro, seq_len, tcfg.head_chunk);
+    const auto mem = tc::estimate_memory(*model, lcfg, micro, seq_len, tcfg.head_chunk, tcfg.chunk_len);
     printf("training %lld LoRA parameters on %zu targets, rank %d, alpha %g; steps %lld, %lld x %lld sequences per step\n",
            (long long) adapter->n_params(), adapter->targets().size(), lcfg.rank, (double) lcfg.alpha,
            (long long) tcfg.max_steps, (long long) micro, (long long) accum);
+    print_chunking(tcfg.chunk_len, seq_len);
     printf("estimated peak memory %s\n", fmt_bytes((double) mem.total()).c_str());
 
     std::vector<tc::Batch> eval_batches;

@@ -29,6 +29,10 @@ struct TrainConfig {
     double     weight_decay   = 0.0;
     double     grad_clip      = 1.0;   // global L2 norm, <= 0 disables clipping
     int64_t    head_chunk     = 256;   // tokens per LM head chunk (bounds the [n_vocab, chunk] logits)
+    // tokens per chunk of a long sequence, 0 = whole sequences. Longer batches are processed chunk by chunk with the
+    // attention keys/values and the recurrent states carried between chunks; loss and gradients are those of the
+    // whole sequences, memory is bounded by the chunk instead of the sequence length (see choose_chunk_len)
+    int64_t    chunk_len      = 0;
     bool       checkpointing  = true;  // false keeps every activation (only useful for tests)
 };
 
@@ -86,14 +90,24 @@ class Trainer {
 struct MemoryEstimate {
     size_t weights     = 0;
     size_t lora        = 0;   // parameters + gradients + AdamW moments
-    size_t checkpoints = 0;
+    size_t checkpoints = 0;   // layer inputs of one chunk (of the whole sequence without chunking)
     size_t layer_work  = 0;   // one layer forward + backward
     size_t head_work   = 0;   // one LM head chunk forward + backward
-    size_t total() const { return weights + lora + checkpoints + layer_work + head_work; }
+    size_t carried     = 0;   // chunked sequences: keys/values, recurrent states at chunk starts, their gradients
+    size_t total() const { return weights + lora + checkpoints + layer_work + head_work + carried; }
 };
 
+// chunk_len as in TrainConfig: 0 (or >= seq_len) = whole sequences
 MemoryEstimate estimate_memory(const BaseModel & model, const LoraConfig & lora, int64_t micro_batch, int64_t seq_len,
-                               int64_t head_chunk);
+                               int64_t head_chunk, int64_t chunk_len = 0);
+
+// the largest chunk length whose estimate fits in budget bytes: seq_len when whole sequences fit, else the largest
+// power of two >= 64 below seq_len that fits, else 64 (the estimate then exceeds the budget)
+int64_t choose_chunk_len(const BaseModel & model, const LoraConfig & lora, int64_t micro_batch, int64_t seq_len,
+                         int64_t head_chunk, size_t budget);
+
+// memory available to the model's backend: Metal's recommended working set, the physical memory for the CPU
+size_t device_memory(const BaseModel & model);
 
 // lists the nodes of the training graphs that the model's backend cannot run (they would fall back to the CPU)
 struct AuditResult {
@@ -101,6 +115,8 @@ struct AuditResult {
     std::vector<std::string> unsupported;  // "op(type) name" per unsupported node, deduplicated
 };
 
+// the graphs of whole sequences of n_tokens tokens, plus those of the middle chunk of sequences of 3 * n_tokens tokens
+// processed in chunks of n_tokens (carried state in and out)
 AuditResult audit_training_graph(BaseModel & model, LoraAdapter & adapter, int64_t n_seqs, int64_t n_tokens);
 
 }  // namespace tc

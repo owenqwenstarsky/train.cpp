@@ -22,6 +22,21 @@ Activations::~Activations() {
     }
 }
 
+SeqState::~SeqState() {
+    if (grad_buf) {
+        ggml_backend_buffer_free(grad_buf);
+    }
+    if (grad_ctx) {
+        ggml_free(grad_ctx);
+    }
+    if (buf) {
+        ggml_backend_buffer_free(buf);
+    }
+    if (ctx) {
+        ggml_free(ctx);
+    }
+}
+
 TrainerImpl::TrainerImpl(BaseModel & model, LoraAdapter & adapter, const TrainConfig & cfg)
     : model(model), adapter(adapter), cfg(cfg), m(model.impl()), lora(adapter.impl()), be(*m.backend), arch(*m.arch) {
     if (lora.model != &model) {
@@ -29,6 +44,9 @@ TrainerImpl::TrainerImpl(BaseModel & model, LoraAdapter & adapter, const TrainCo
     }
     if (cfg.head_chunk <= 0) {
         throw Error("head_chunk must be positive");
+    }
+    if (cfg.chunk_len < 0) {
+        throw Error("chunk_len must not be negative");
     }
 
     const size_t n = lora.weights.size() * 2;
@@ -59,6 +77,7 @@ TrainerImpl::TrainerImpl(BaseModel & model, LoraAdapter & adapter, const TrainCo
 }
 
 TrainerImpl::~TrainerImpl() {
+    seq.reset();
     act.reset();
     if (grad_buf) {
         ggml_backend_buffer_free(grad_buf);
@@ -102,6 +121,70 @@ void TrainerImpl::ensure_activations(int64_t n_tokens, int64_t n_seqs) {
     act = std::move(a);
 }
 
+void TrainerImpl::ensure_seq_state(int64_t n_tokens, int64_t n_seqs, int64_t chunk, bool training) {
+    if (seq && seq->n_tokens == n_tokens && seq->n_seqs == n_seqs && seq->chunk == chunk && seq->training == training) {
+        return;
+    }
+    seq.reset();
+    auto st = std::make_unique<SeqState>();
+    st->n_tokens = n_tokens;
+    st->n_seqs   = n_seqs;
+    st->chunk    = chunk;
+    st->n_chunks = (n_tokens + chunk - 1) / chunk;
+    st->training = training;
+    if (st->n_chunks < 2) {
+        throw Error("internal: carried state for a batch of a single chunk");
+    }
+
+    const int64_t L     = m.summary.n_layer;
+    const int64_t n_pos = (st->n_chunks - 1) * chunk;
+    const int64_t n_col = training ? st->n_chunks - 1 : std::min<int64_t>(2, st->n_chunks - 1);
+    // the backward never reaches the layers below the lowest target, they need no gradients
+    const int lo = std::max(0, lora.lowest_layer());
+
+    st->layers.resize(L);
+    size_t n_tensors = 8;
+    for (int64_t l = 0; l < L; ++l) {
+        for (const CarrySpec & spec : arch.carry_specs((int) l)) {
+            st->layers[l].push_back({spec, nullptr, nullptr});
+            n_tensors += 2;
+        }
+    }
+    ggml_init_params ip = {ggml_tensor_overhead() * n_tensors, nullptr, true};
+    st->ctx = ggml_init(ip);
+    for (int64_t l = 0; l < L; ++l) {
+        for (size_t j = 0; j < st->layers[l].size(); ++j) {
+            auto & cr = st->layers[l][j];
+            const int64_t rows = cr.spec.n * n_seqs;
+            cr.val = ggml_new_tensor_2d(st->ctx, GGML_TYPE_F32, rows, cr.spec.kind == CarryKind::Append ? n_pos : n_col);
+            ggml_format_name(cr.val, "carry_%lld_%zu", (long long) l, j);
+        }
+    }
+    st->buf = be.alloc_ctx_tensors(st->ctx);
+
+    if (training) {
+        // the gradients live in a separate buffer, cleared at once before every backward pass
+        ggml_init_params gp = {ggml_tensor_overhead() * n_tensors, nullptr, true};
+        st->grad_ctx = ggml_init(gp);
+        for (int64_t l = lo; l < L; ++l) {
+            for (size_t j = 0; j < st->layers[l].size(); ++j) {
+                auto & cr = st->layers[l][j];
+                const int64_t rows = cr.spec.n * n_seqs;
+                cr.grad = ggml_new_tensor_2d(st->grad_ctx, GGML_TYPE_F32, rows, cr.spec.kind == CarryKind::Append ? n_pos : 2);
+                ggml_format_name(cr.grad, "carry_grad_%lld_%zu", (long long) l, j);
+            }
+        }
+        if (ggml_get_first_tensor(st->grad_ctx)) {
+            st->grad_buf = be.alloc_ctx_tensors(st->grad_ctx);
+        }
+    }
+    seq = std::move(st);
+}
+
+int64_t TrainerImpl::chunk_len_for(int64_t n_tokens) const {
+    return cfg.chunk_len > 0 && cfg.chunk_len < n_tokens ? cfg.chunk_len : n_tokens;
+}
+
 void TrainerImpl::zero_grads() {
     ggml_backend_buffer_clear(grad_buf, 0);
 }
@@ -115,7 +198,8 @@ ggml_tensor * TrainerImpl::build_embed(BuildCtx & bc, const Batch * b) {
     return ggml_get_rows(bc.ctx, arch.tok_embd(), ids);
 }
 
-void TrainerImpl::build_backward(GraphCtx & g, ggml_tensor * loss) {
+void TrainerImpl::build_backward(GraphCtx & g, ggml_tensor * loss,
+                                 const std::unordered_map<const ggml_tensor *, ggml_tensor *> * extra_accs) {
     ggml_set_loss(loss);
     ggml_cgraph * gf = g.graph();
     ggml_build_forward_expand(gf, loss);
@@ -123,28 +207,127 @@ void TrainerImpl::build_backward(GraphCtx & g, ggml_tensor * loss) {
     const int n_nodes = ggml_graph_n_nodes(gf);
     std::vector<ggml_tensor *> accs(n_nodes, nullptr);
     for (int i = 0; i < n_nodes; ++i) {
-        auto it = grad_of.find(ggml_graph_node(gf, i));
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        auto it = grad_of.find(node);
         if (it != grad_of.end()) {
             accs[i] = it->second;
+        } else if (extra_accs) {
+            auto ie = extra_accs->find(node);
+            if (ie != extra_accs->end()) {
+                accs[i] = ie->second;
+            }
         }
     }
     ggml_build_backward_expand(g.ctx(), gf, accs.data());
     mark_loss_grad_input(gf, loss);
 }
 
+std::vector<ggml_tensor *> TrainerImpl::carry_inputs(ggml_context * ctx, int il, int64_t c, bool params,
+                                                     std::unordered_map<const ggml_tensor *, ggml_tensor *> * accs,
+                                                     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> * replace_grads) {
+    const auto & carries = seq->layers.at(il);
+    std::vector<ggml_tensor *> in(carries.size(), nullptr);
+    if (c == 0) {
+        return in;
+    }
+    const int64_t S = seq->n_seqs;
+    for (size_t j = 0; j < carries.size(); ++j) {
+        const auto & cr = carries[j];
+        const int64_t n = cr.spec.n;
+        ggml_tensor * t;
+        if (cr.spec.kind == CarryKind::Append) {
+            // the values of positions [0, c * chunk), one [n, S] slab per position
+            const int64_t P = c * seq->chunk;
+            t = alias_3d(ctx, cr.val, n, S, P, 0);
+            if (params) {
+                if (!cr.grad) {
+                    throw Error("internal: no gradient buffer for the carried state of layer " + std::to_string(il));
+                }
+                ggml_set_param(t);
+                (*accs)[t] = alias_3d(ctx, cr.grad, n, S, P, 0);
+            }
+        } else {
+            t = alias_rows(ctx, cr.val, n, S, (size_t) seq->col(c) * cr.val->nb[1]);
+            if (params) {
+                if (!cr.grad) {
+                    throw Error("internal: no gradient buffer for the carried state of layer " + std::to_string(il));
+                }
+                ggml_set_param(t);
+                // the gradient of the state left by chunk c - 1
+                replace_grads->push_back({t, alias_rows(ctx, cr.grad, n, S, (size_t) ((c - 1) % 2) * cr.grad->nb[1])});
+            }
+        }
+        ggml_format_name(t, "carry_in_%d_%zu", il, j);
+        in[j] = t;
+    }
+    return in;
+}
+
+void TrainerImpl::build_forward(GraphCtx & g, BuildCtx & bc, const Batch * b, int64_t c, bool store_ckpt, bool store_carry) {
+    const int64_t L = m.summary.n_layer;
+    const int64_t H = m.summary.n_embd;
+    const int64_t N = bc.n_rows();
+    ggml_context * ctx = g.ctx();
+    ggml_cgraph *  gf  = g.graph();
+
+    // the last chunk carries nothing forward
+    store_carry = store_carry && bc.chunked && c < seq->n_chunks - 1;
+
+    ggml_tensor * x = build_embed(bc, b);
+    if (store_ckpt) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, x, alias_rows(ctx, act->ckpt[0], H, N, 0)));
+    }
+    for (int64_t l = 0; l < L; ++l) {
+        if (bc.chunked) {
+            bc.carry_in = carry_inputs(ctx, (int) l, c, false, nullptr, nullptr);
+            bc.carry_out.clear();
+        }
+        x = arch.build_layer(bc, (int) l, x);
+        if (store_carry) {
+            const auto & carries = seq->layers[l];
+            if (bc.carry_out.size() != carries.size()) {
+                throw Error("internal: layer " + std::to_string(l) + " did not export its carried state");
+            }
+            for (size_t j = 0; j < carries.size(); ++j) {
+                const auto & cr = carries[j];
+                ggml_tensor * out = bc.carry_out[j];
+                ggml_tensor * dst;
+                if (cr.spec.kind == CarryKind::Append) {
+                    dst = alias_3d(ctx, cr.val, cr.spec.n, seq->n_seqs, bc.n_tokens, (size_t) (c * seq->chunk) * cr.val->nb[1]);
+                } else {
+                    dst = alias_rows(ctx, cr.val, cr.spec.n, seq->n_seqs, (size_t) seq->col(c + 1) * cr.val->nb[1]);
+                }
+                if (ggml_nelements(out) != ggml_nelements(dst)) {
+                    throw Error("internal: carried state of layer " + std::to_string(l) + " has the wrong size");
+                }
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, out, dst));
+            }
+        }
+        if (store_ckpt) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, x, alias_rows(ctx, act->ckpt[l + 1], H, N, 0)));
+        }
+    }
+}
+
 void TrainerImpl::forward_checkpoints(const Batch & b) {
     const int64_t L = m.summary.n_layer;
     GraphCtx g(arch.layer_graph_nodes() * L + 1024, false);
     BuildCtx bc(g.ctx(), b.n_tokens, b.n_seqs, &lora.map);
+    build_forward(g, bc, &b, -1, true, false);
+    be.compute(g.graph(), [&] { bc.fill_inputs(); });
+}
 
-    ggml_cgraph * gf = g.graph();
-    ggml_tensor * x = build_embed(bc, &b);
-    ggml_build_forward_expand(gf, ggml_cpy(g.ctx(), x, act->ckpt[0]));
-    for (int64_t l = 0; l < L; ++l) {
-        x = arch.build_layer(bc, (int) l, x);
-        ggml_build_forward_expand(gf, ggml_cpy(g.ctx(), x, act->ckpt[l + 1]));
+void TrainerImpl::forward_chunk(const Batch & b, int64_t c, bool store_ckpt, bool store_carry) {
+    const int64_t L = m.summary.n_layer;
+    GraphCtx g(arch.layer_graph_nodes() * L + 1024, false);
+    BuildCtx bc(g.ctx(), b.n_tokens, b.n_seqs, &lora.map);
+    bc.chunked = true;
+    bc.pos0    = c * seq->chunk;
+    build_forward(g, bc, &b, c, store_ckpt, store_carry);
+    if (ggml_graph_n_nodes(g.graph()) == 0) {
+        return;
     }
-    be.compute(gf, [&] { bc.fill_inputs(); });
+    be.compute(g.graph(), [&] { bc.fill_inputs(); });
 }
 
 ggml_tensor * TrainerImpl::build_head_chunk(GraphCtx & g, BuildCtx & bc, int64_t n_rows, const int32_t * labels,
@@ -213,16 +396,50 @@ double TrainerImpl::head(const Batch & b, double loss_scale, bool backward) {
 }
 
 TrainerImpl::LayerGraph TrainerImpl::build_layer_backward(GraphCtx & g, BuildCtx & bc, int il, bool need_dx,
-                                                          ggml_tensor * dy_in, ggml_tensor * dy_out) {
+                                                          ggml_tensor * dy_in, ggml_tensor * dy_out, int64_t c) {
     ggml_context * ctx = g.ctx();
     ggml_tensor * xin = bc.input_x;
     if (need_dx) {
         ggml_set_param(xin);
     }
+
+    // carried state of the earlier chunks: parameters of this graph whose gradients flow back to the earlier chunks
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> carry_accs;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> replace_grads;
+    if (bc.chunked) {
+        bc.carry_in = carry_inputs(ctx, il, c, true, &carry_accs, &replace_grads);
+        bc.carry_out.clear();
+    }
+
     ggml_tensor * y = arch.build_layer(bc, il, xin);
     // surrogate loss whose gradient with respect to the layer inputs and parameters is the vector-Jacobian product
     ggml_tensor * loss = ggml_sum(ctx, ggml_mul(ctx, y, dy_in));
-    build_backward(g, loss);
+
+    // the later chunks depend on the state this chunk carries forward, through gradients accumulated in seq
+    if (bc.chunked && c < seq->n_chunks - 1) {
+        const auto & carries = seq->layers.at(il);
+        if (bc.carry_out.size() != carries.size()) {
+            throw Error("internal: layer " + std::to_string(il) + " did not export its carried state");
+        }
+        for (size_t j = 0; j < carries.size(); ++j) {
+            const auto & cr = carries[j];
+            ggml_tensor * gin;
+            if (cr.spec.kind == CarryKind::Append) {
+                gin = alias_3d(ctx, cr.grad, cr.spec.n, seq->n_seqs, bc.n_tokens, (size_t) (c * seq->chunk) * cr.grad->nb[1]);
+            } else {
+                gin = alias_rows(ctx, cr.grad, cr.spec.n, seq->n_seqs, (size_t) (c % 2) * cr.grad->nb[1]);
+            }
+            ggml_tensor * out = bc.carry_out[j];
+            if (ggml_nelements(out) != ggml_nelements(gin)) {
+                throw Error("internal: carried state of layer " + std::to_string(il) + " has the wrong size");
+            }
+            if (!ggml_are_same_shape(out, gin)) {
+                out = ggml_reshape(ctx, ggml_is_contiguous(out) ? out : ggml_cont(ctx, out), gin);
+            }
+            loss = ggml_add(ctx, loss, ggml_sum(ctx, ggml_mul(ctx, out, gin)));
+        }
+    }
+    build_backward(g, loss, &carry_accs);
 
     LayerGraph res;
     res.loss = loss;
@@ -230,11 +447,20 @@ TrainerImpl::LayerGraph TrainerImpl::build_layer_backward(GraphCtx & g, BuildCtx
         res.dx = ggml_graph_get_grad(g.graph(), xin);
         ggml_build_forward_expand(g.graph(), ggml_cpy(ctx, res.dx, dy_out));
     }
+    for (auto & [t, dst] : replace_grads) {
+        ggml_tensor * gr = ggml_graph_get_grad(g.graph(), t);
+        if (!gr) {
+            throw Error("internal: the carried state of layer " + std::to_string(il) + " has no gradient");
+        }
+        ggml_build_forward_expand(g.graph(), ggml_cpy(ctx, gr, dst));
+    }
     return res;
 }
 
-void TrainerImpl::backward_layers(const Batch & b) {
+void TrainerImpl::backward_layers(const Batch & b, int64_t c) {
     const int64_t L  = m.summary.n_layer;
+    const int64_t H  = m.summary.n_embd;
+    const int64_t N  = b.n_tokens * b.n_seqs;
     const int     lo = std::max(0, lora.lowest_layer());
 
     int cur = 0;
@@ -245,9 +471,14 @@ void TrainerImpl::backward_layers(const Batch & b) {
         }
         GraphCtx g(arch.layer_graph_nodes() * 8 + 1024, true);
         BuildCtx bc(g.ctx(), b.n_tokens, b.n_seqs, &lora.map);
-        ggml_tensor * x = act->ckpt[l];
-        bc.input_x = alias_rows(g.ctx(), x, x->ne[0], x->ne[1], 0);
-        LayerGraph lg = build_layer_backward(g, bc, (int) l, need_dx, act->dy[cur], act->dy[1 - cur]);
+        if (c >= 0) {
+            bc.chunked = true;
+            bc.pos0    = c * seq->chunk;
+        }
+        bc.input_x = alias_rows(g.ctx(), act->ckpt[l], H, N, 0);
+        ggml_tensor * dy_in  = alias_rows(g.ctx(), act->dy[cur], H, N, 0);
+        ggml_tensor * dy_out = alias_rows(g.ctx(), act->dy[1 - cur], H, N, 0);
+        LayerGraph lg = build_layer_backward(g, bc, (int) l, need_dx, dy_in, dy_out, c);
         be.compute(g.graph(), [&] {
             bc.fill_inputs();
             set_loss_grad_one(g.graph(), lg.loss);
@@ -297,10 +528,78 @@ static void check_batch(const Batch & b, int64_t n_vocab) {
     }
 }
 
+// positions [t0, t0 + n) of every sequence of b
+static Batch slice_batch(const Batch & b, int64_t t0, int64_t n) {
+    Batch r;
+    r.n_seqs   = b.n_seqs;
+    r.n_tokens = n;
+    r.tokens.resize(b.n_seqs * n);
+    r.labels.resize(b.n_seqs * n);
+    for (int64_t s = 0; s < b.n_seqs; ++s) {
+        std::copy_n(b.tokens.begin() + s * b.n_tokens + t0, n, r.tokens.begin() + s * n);
+        std::copy_n(b.labels.begin() + s * b.n_tokens + t0, n, r.labels.begin() + s * n);
+    }
+    return r;
+}
+
+// a batch longer than one chunk: a forward pass over the chunks stores the carried state at every chunk start, then
+// the chunks are processed in reverse order, each recomputed from its carried state, with its LM head and backward
+// pass; the gradients of the carried state flow from every chunk to the earlier ones
+double TrainerImpl::micro_batch_chunked(const Batch & b, int64_t chunk, double loss_scale, bool backward) {
+    ensure_activations(chunk, b.n_seqs);
+    ensure_seq_state(b.n_tokens, b.n_seqs, chunk, backward);
+    const int64_t n = seq->n_chunks;
+    auto chunk_batch = [&](int64_t c) { return slice_batch(b, c * chunk, seq->chunk_tokens(c)); };
+
+    double loss = 0.0;
+    if (!backward) {
+        for (int64_t c = 0; c < n; ++c) {
+            const Batch bc = chunk_batch(c);
+            forward_chunk(bc, c, true, true);
+            loss += head(bc, loss_scale, false);
+        }
+        return loss;
+    }
+
+    // last chunk with a target: the chunks after it have no loss and no influence on the loss
+    int64_t last = -1;
+    std::vector<Batch> chunks(n);
+    for (int64_t c = 0; c < n; ++c) {
+        chunks[c] = chunk_batch(c);
+        if (chunks[c].n_label_tokens() > 0) {
+            last = c;
+        }
+    }
+    if (last < 0) {
+        return 0.0;
+    }
+
+    // forward over the chunks that the backward pass needs; the last one keeps its layer inputs
+    for (int64_t c = 0; c <= last; ++c) {
+        forward_chunk(chunks[c], c, c == last, c < last);
+    }
+
+    if (seq->grad_buf) {
+        ggml_backend_buffer_clear(seq->grad_buf, 0);
+    }
+    for (int64_t c = last; c >= 0; --c) {
+        if (c != last) {
+            forward_chunk(chunks[c], c, true, false);
+        }
+        loss += head(chunks[c], loss_scale, true);
+        backward_layers(chunks[c], c);
+    }
+    return loss;
+}
+
 double TrainerImpl::micro_batch(const Batch & b, double loss_scale, bool backward) {
     check_batch(b, m.summary.n_vocab);
     if (backward && !cfg.checkpointing) {
         return full_graph(b, loss_scale);
+    }
+    const int64_t chunk = chunk_len_for(b.n_tokens);
+    if (chunk < b.n_tokens) {
+        return micro_batch_chunked(b, chunk, loss_scale, backward);
     }
     ensure_activations(b.n_tokens, b.n_seqs);
     forward_checkpoints(b);
@@ -434,9 +733,7 @@ EvalMetrics Trainer::evaluate(const std::vector<Batch> & batches) {
         if (b.n_label_tokens() == 0) {
             continue;
         }
-        I.ensure_activations(b.n_tokens, b.n_seqs);
-        I.forward_checkpoints(b);
-        sum += I.head(b, 1.0, false);
+        sum += I.micro_batch(b, 1.0, false);
         em.n_targets += b.n_label_tokens();
     }
     em.loss = em.n_targets > 0 ? sum / (double) em.n_targets : 0.0;
