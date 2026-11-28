@@ -209,6 +209,7 @@ void ggml_compute_forward_gated_delta_net_back(
     const struct ggml_tensor * src_beta  = dst->src[4];
     const struct ggml_tensor * src_state = dst->src[5];
     const struct ggml_tensor * src_grad  = dst->src[6];
+    const struct ggml_tensor * src_gs    = dst->src[7];  // gradient of the final state, optional
 
     const int64_t S   = src_v->ne[0];
     const int64_t H_v = src_v->ne[1];
@@ -218,12 +219,14 @@ void ggml_compute_forward_gated_delta_net_back(
     const int64_t C   = ggml_get_op_params_i32(dst, 0);
     const int64_t n_ck = (T + C - 1) / C;
     const int64_t r   = H_v / H_k;
+    const bool need_dstate = ggml_get_op_params_i32(dst, 1) != 0;
 
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
     GGML_ASSERT(ggml_is_contiguous_rows(src_v));
     GGML_ASSERT(ggml_is_contiguous_rows(src_grad));
     GGML_ASSERT(ggml_is_contiguous(src_state));
+    GGML_ASSERT(src_gs == nullptr || ggml_is_contiguous(src_gs));
 
     const float scale = 1.0f / sqrtf((float) S);
 
@@ -232,6 +235,7 @@ void ggml_compute_forward_gated_delta_net_back(
     float * dv_base = dk_base + S * H_k * T * NS;
     float * dg_base = dv_base + S * H_v * T * NS;
     float * db_base = dg_base + H_v * T * NS;
+    float * ds_base = db_base + H_v * T * NS;  // gradient of the initial state, when need_dstate
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -310,7 +314,12 @@ void ggml_compute_forward_gated_delta_net_back(
                 step(W, iv, ik, t, s);
             }
 
-            memset(dSM, 0, S * S * sizeof(float));
+            // gradient of the state after the last token
+            if (src_gs) {
+                memcpy(dSM, (const float *) src_gs->data + (s * H_v + iv) * S * S, S * S * sizeof(float));
+            } else {
+                memset(dSM, 0, S * S * sizeof(float));
+            }
 
             for (int64_t c = n_ck - 1; c >= 0; --c) {
                 const int64_t t0 = c * C;
@@ -399,6 +408,11 @@ void ggml_compute_forward_gated_delta_net_back(
                     dg_base[iv + H_v * (t + T * s)] = dgv;
                     db_base[iv + H_v * (t + T * s)] = dbeta;
                 }
+            }
+
+            // dSM is now the gradient of the state before the first token
+            if (need_dstate) {
+                memcpy(ds_base + (s * H_v + iv) * S * S, dSM, S * S * sizeof(float));
             }
         }
     }

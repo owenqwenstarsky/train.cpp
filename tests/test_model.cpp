@@ -162,4 +162,28 @@ TEST_CASE("memory estimate grows with the batch") {
     CHECK(b.checkpoints == 16 * a.checkpoints);
 }
 
+TEST_CASE("memory estimate of chunked sequences") {
+    auto m = tct::load(tct::tiny_model());
+    tc::LoraConfig c;
+    const auto whole = tc::estimate_memory(*m, c, 1, 8192, 256);
+    const auto same  = tc::estimate_memory(*m, c, 1, 8192, 256, 8192);  // one chunk is whole sequences
+    const auto ch    = tc::estimate_memory(*m, c, 1, 8192, 256, 1024);
+    CHECK(whole.carried == 0);
+    CHECK(same.total() == whole.total());
+    CHECK(ch.carried > 0);
+    CHECK(ch.checkpoints * 8 == whole.checkpoints);
+    CHECK(ch.layer_work < whole.layer_work);  // attention scores of 1024 queries instead of 8192
+    CHECK(ch.total() < whole.total());
+
+    // the chosen chunk fits the budget, whole sequences when they fit
+    CHECK(tc::choose_chunk_len(*m, c, 1, 8192, 256, whole.total()) == 8192);
+    const size_t budget = (ch.total() + whole.total()) / 2;
+    const int64_t chosen = tc::choose_chunk_len(*m, c, 1, 8192, 256, budget);
+    CHECK(chosen < 8192);
+    CHECK(chosen >= 1024);
+    CHECK(tc::estimate_memory(*m, c, 1, 8192, 256, chosen).total() <= budget);
+    CHECK(tc::choose_chunk_len(*m, c, 1, 8192, 256, 0) == 64);  // nothing fits: the smallest chunk
+    CHECK(tc::device_memory(*m) > 0);
+}
+
 }  // TEST_SUITE

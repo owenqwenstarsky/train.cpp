@@ -2721,10 +2721,12 @@ extern "C" {
             struct ggml_tensor  * c,
             struct ggml_tensor  * grad); // [d_inner, n_t, n_s]
 
-    // gradient of ggml_gated_delta_net_ext (scalar gate, no replay) with respect to q, k, v, g and beta
-    //   grad: gradient of the attention output [S_v, H_v, n_tokens, n_seqs]
+    // gradient of ggml_gated_delta_net_ext (scalar gate, no replay) with respect to q, k, v, g, beta and the initial state
+    //   grad:       gradient of the attention output [S_v, H_v, n_tokens, n_seqs]
+    //   grad_state: gradient of the final state [S_v, S_v, H_v, n_seqs] (contiguous), or NULL for zero
     //   result: F32 1D, packs dq [S_k, H_k, n_tokens, n_seqs], dk (same shape), dv [S_v, H_v, n_tokens, n_seqs],
-    //           dg [1, H_v, n_tokens, n_seqs] and dbeta [1, H_v, n_tokens, n_seqs], in this order
+    //           dg [1, H_v, n_tokens, n_seqs] and dbeta [1, H_v, n_tokens, n_seqs], in this order,
+    //           then the gradient of the initial state [S_v, S_v, H_v, n_seqs] when need_dstate is true
     //   the state is recomputed from checkpoints taken every n_chunk tokens
     GGML_API struct ggml_tensor * ggml_gated_delta_net_back(
             struct ggml_context * ctx,
@@ -2735,7 +2737,9 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             struct ggml_tensor  * grad,
-            int                   n_chunk);
+            struct ggml_tensor  * grad_state,
+            int                   n_chunk,
+            bool                  need_dstate);
 
     // AdamW optimizer step
     // Paper: https://arxiv.org/pdf/1711.05101v3.pdf

@@ -38,6 +38,11 @@ third_party/
 - An architecture reads its hyperparameters, binds its tensors and builds forward graphs:
   `embed`, `layer(l, x)`, `final_norm`, `output`. It never writes backward code: gradients come from
   ggml's autodiff.
+- For chunked sequences, `BuildCtx` carries the chunk's first position (`pos0`) and the layer's carried state.
+  `carry_specs(il)` declares what a layer carries between chunks. `Append` state has a value per token
+  (attention keys and values); a chunk reads those of all earlier tokens. `Replace` state has a fixed size (the
+  DeltaNet recurrent state and convolution window); a chunk reads the state left by the previous one. The
+  architecture only builds graphs with these inputs and outputs. The trainer owns the buffers and gradients.
 - `BuildCtx::mm(w, x)` multiplies by a base weight and adds the LoRA term `s * B (A x)` when `w` has an
   adapter. `BuildCtx::mm_f32` marks matmuls between activations (attention) and the LoRA products as
   F32-precision, so Metal does not stage them in half precision. Base weight matmuls use the fast kernels.
@@ -49,6 +54,10 @@ third_party/
   - partial interleaved M-RoPE (sections `[11, 11, 10, 0]`)
   - the L2-normalised q/k and the causal conv of the DeltaNet layers
   - tied or untied output
+  - chunked sequences: RoPE positions and the causal mask start at `pos0`. Keys and values are carried in a
+    `[head_dim * n_head_kv, n_seqs, T]` layout, so the earlier chunks' keys are a prefix of the cache that is
+    concatenated before the chunk's own. A DeltaNet layer starts from the carried state, and its convolution
+    reads the previous chunk's last `conv_kernel - 1` inputs instead of zeros
 
 **LoraAdapter** (`lora/lora.cpp`)
 - Targets are base tensor names: `all`, short names (`ffn_up`) or globs (`blk.*.attn_*`), minus
@@ -72,6 +81,27 @@ third_party/
   4. **Optimizer.** Global gradient norm, clipping, `ggml_opt_step_adamw` per parameter with the learning
      rate of the schedule (linear warmup, then cosine, linear or constant).
 - The loss is the mean over all target tokens of the step. `evaluate` runs steps 1 and 2 only.
+- **Chunked sequences** (`TrainConfig::chunk_len`, for batches longer than one chunk). `SeqState` holds the
+  carried state of every layer:
+  - the keys and values of all positions and their accumulated gradients
+  - the DeltaNet states at every chunk start
+  - two alternating gradient buffers per DeltaNet state
+
+  A micro-batch then runs:
+  1. A forward pass over the chunks up to the last one with a target. Each chunk reads the state of the
+     earlier chunks and stores its own. The last of these chunks keeps its layer inputs.
+  2. The chunks in reverse order. Each chunk is recomputed from the stored state (one chunk of checkpoints),
+     then runs the head and the layer backward. The layer graph marks the carried inputs as parameters:
+     - key/value gradients accumulate in place into the cache gradients of the earlier positions, through
+       ggml's gradient accumulators
+     - the gradient of the state input is copied for the previous chunk
+
+     The surrogate loss adds `sum(carry_out * carry_grad)`, the gradient that the later chunks sent to the
+     state this chunk produced.
+
+  Chunks are processed in reverse and layers top-down, so every incoming gradient is complete when it is
+  used. The result equals the whole-sequence gradient. `evaluate` keeps only the live recurrent state.
+  Batches of one chunk build the same graphs as before.
 - `save_state` / `load_state` store the AdamW moments, the step counter and an extra JSON string (the CLI
   puts the data position and its options there) in a GGUF file.
 
@@ -113,10 +143,10 @@ The patches live in `third_party/llama.cpp` (to be carried as commits on a fork)
 
 | File | Change |
 |---|---|
-| `ggml/include/ggml.h`, `ggml/src/ggml.c` | new ops `MUL_MAT_T`, `SSM_CONV_BACK`, `GATED_DELTA_NET_BACK`, `CROSS_ENTROPY_LOSS_SPARSE(_BACK)`; backward rules for `SSM_CONV`, `GATED_DELTA_NET` (scalar gate) and sparse cross entropy; the `MUL_MAT` input gradient uses `MUL_MAT_T` (no F32 copy of a quantized weight); the `VIEW` backward asserts a contiguous source (its gradient was silently wrong otherwise) |
-| `ggml/src/ggml-cpu/ops-train.cpp` (new), `ggml-cpu.c`, `ops.h`, `CMakeLists.txt` | CPU kernels of the new ops |
+| `ggml/include/ggml.h`, `ggml/src/ggml.c` | new ops `MUL_MAT_T`, `SSM_CONV_BACK`, `GATED_DELTA_NET_BACK`, `CROSS_ENTROPY_LOSS_SPARSE(_BACK)`; backward rules for `SSM_CONV`, `GATED_DELTA_NET` (scalar gate, including the gradients of the initial and the final state, for chunked sequences) and sparse cross entropy; the `MUL_MAT` input gradient uses `MUL_MAT_T` (no F32 copy of a quantized weight); the `VIEW` backward asserts a contiguous source (its gradient was silently wrong otherwise) |
+| `ggml/src/ggml-cpu/ops-train.cpp` (new), `ggml-cpu.c`, `ops.h`, `CMakeLists.txt` | CPU kernels of the new ops; `GATED_DELTA_NET_BACK` starts from the gradient of the final state (optional `src[7]`) and can append the gradient of the initial state |
 | `ggml/src/ggml-cpu/ops.cpp` | `silu_back` and `sigmoid_back` honour the row strides of dims 1-3 (they read the wrong rows for strided views) |
-| `ggml/src/ggml-metal/kernels/train.metal` (new), `ggml-metal-ops-train.inc` (new) | Metal kernels and encoders: `MUL_MAT_T` and `OUT_PROD` (one tiled simdgroup-matrix GEMM that dequantizes every weight type on load), `GATED_DELTA_NET_BACK`, `RMS_NORM_BACK`, `SOFT_MAX_BACK`, `SIGMOID_BACK`, strided `SILU_BACK`, `REPEAT_BACK`, `SSM_CONV_BACK`, sparse cross entropy and its backward |
+| `ggml/src/ggml-metal/kernels/train.metal` (new), `ggml-metal-ops-train.inc` (new) | Metal kernels and encoders: `MUL_MAT_T` and `OUT_PROD` (one tiled simdgroup-matrix GEMM that dequantizes every weight type on load), `GATED_DELTA_NET_BACK` (with the state gradients), `RMS_NORM_BACK`, `SOFT_MAX_BACK`, `SIGMOID_BACK`, strided `SILU_BACK`, `REPEAT_BACK`, `SSM_CONV_BACK`, sparse cross entropy and its backward |
 | `ggml-metal-device.m`, `ggml-metal-ops.cpp/.h`, `ggml-metal-impl.h`, `ggml-metal.cpp`, Metal `CMakeLists.txt` | `supports_op`, dispatch, kernel arguments, scratch memory for `GATED_DELTA_NET_BACK`, the new kernel library |
 | `ggml-metal-ops.cpp` | `ACC` and `SET` (not in place) dispatch enough threadgroups for rows longer than one threadgroup (values past the first 1024 of a row were left unwritten) |
 | `ggml/src/ggml-backend.cpp` | `GATED_DELTA_NET_BACK` may allocate scratch memory after its result |
@@ -142,13 +172,13 @@ second kernel.
 
 | Suite | What it checks |
 |---|---|
-| `model` | summaries, quantized mmap, rejection of unsupported files, target patterns, memory estimate |
+| `model` | summaries, quantized mmap, rejection of unsupported files, target patterns, memory estimate and chunk choice |
 | `data` | tokenizer, chat masks, tool calls and tool definitions with the real Qwen3.5 template, turn weights, exact chat contexts, formats, truncation, error line numbers, cache, parallel loading, batching, resumable order |
 | `forward` | our logits vs libllama on tiny models (CPU and Metal, F32 and quantized, fused and unfused) |
-| `grad` | LoRA gradients vs finite differences; checkpointed vs single-graph autodiff; head-chunk and accumulation invariance; quantized vs dequantized base; Metal vs CPU |
-| `train` | overfitting, the AdamW step, the schedule, exact resume, adapter round trip, libllama logits with our adapter, masked loss |
-| `ops` | each training op: CPU vs naive references, Metal vs CPU, and zero unsupported ops on Metal |
-| `cli` | make a tiny model, train with checkpoints, resume (identical adapter), evaluate; render and train tool calling data with the Qwen3.5 template |
+| `grad` | LoRA gradients vs finite differences; checkpointed vs single-graph autodiff; head-chunk and accumulation invariance; quantized vs dequantized base; Metal vs CPU; chunked vs whole sequences (chunks of 1 to 69 tokens, fused tensors, padding, upper-layer targets, quantized, Metal) and finite differences with chunks |
+| `train` | overfitting, the AdamW step, the schedule, exact resume, adapter round trip, libllama logits with our adapter, masked loss, chunked evaluation and training |
+| `ops` | each training op: CPU vs naive references, Metal vs CPU, the delta net state gradients vs finite differences, and zero unsupported ops on Metal (whole and chunked graphs) |
+| `cli` | make a tiny model, train with checkpoints, resume (identical adapter), evaluate (whole and chunked); render and train tool calling data with the Qwen3.5 template (whole and chunked) |
 
 The tiny models are random Qwen3.5 files written by `traincpp-tiny`, with the real head sizes and a
 byte-level vocabulary that libllama can load. Set `TRAINCPP_TEST_NO_METAL=1` to run the CPU paths only.

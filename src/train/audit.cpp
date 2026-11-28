@@ -66,6 +66,31 @@ AuditResult audit_training_graph(BaseModel & model, LoraAdapter & adapter, int64
         audit_graph(I.be, g.graph(), res, seen);
     }
 
+    // the middle one of three chunks: forward and backward with the carried state of the earlier chunks as input and
+    // the state for the later chunks as output
+    {
+        I.ensure_seq_state(3 * n_tokens, n_seqs, n_tokens, true);
+        {
+            detail::GraphCtx g(I.arch.layer_graph_nodes() * L + 1024, false);
+            detail::BuildCtx bc(g.ctx(), n_tokens, n_seqs, &I.lora.map);
+            bc.chunked = true;
+            bc.pos0    = n_tokens;
+            I.build_forward(g, bc, nullptr, 1, true, true);
+            audit_graph(I.be, g.graph(), res, seen);
+        }
+        const int lo = std::max(0, I.lora.lowest_layer());
+        for (int64_t l = L - 1; l >= lo; --l) {
+            detail::GraphCtx g(I.arch.layer_graph_nodes() * 8 + 1024, true);
+            detail::BuildCtx bc(g.ctx(), n_tokens, n_seqs, &I.lora.map);
+            bc.chunked = true;
+            bc.pos0    = n_tokens;
+            ggml_tensor * x = I.act->ckpt[l];
+            bc.input_x = detail::alias_rows(g.ctx(), x, x->ne[0], x->ne[1], 0);
+            I.build_layer_backward(g, bc, (int) l, l > lo, I.act->dy[0], I.act->dy[1], 1);
+            audit_graph(I.be, g.graph(), res, seen);
+        }
+    }
+
     // LM head with backward
     {
         const int64_t nr = std::min<int64_t>(cfg.head_chunk, n_tokens * n_seqs);

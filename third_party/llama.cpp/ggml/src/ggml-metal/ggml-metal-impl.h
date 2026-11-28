@@ -1518,6 +1518,8 @@ typedef struct {
     int32_t  C;
     int32_t  n_ck;
     int32_t  direct; // dq and dk are written to dst (H_k == H_v) instead of per value head scratch
+    int32_t  has_gs; // the gradient of the final state is given (else zero)
+    int32_t  need_ds; // the gradient of the initial state is written after dbeta
     uint64_t nbq1, nbq2, nbq3;
     uint64_t nbk1, nbk2, nbk3;
     uint64_t nbv1, nbv2, nbv3;

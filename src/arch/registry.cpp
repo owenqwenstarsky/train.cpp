@@ -78,6 +78,10 @@ ggml_tensor * BuildCtx::zeros(const int64_t * ne, int n_dims) {
 
 void BuildCtx::fill_inputs() {
     for (auto & in : inputs_) {
+        // inputs of graph sections that nothing computed depends on are not allocated
+        if (!in.t->buffer) {
+            continue;
+        }
         in.fill(in.t);
     }
 }

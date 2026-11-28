@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace tc::detail {
 
@@ -33,5 +34,8 @@ void mark_loss_grad_input(ggml_cgraph * gb, ggml_tensor * loss);
 // a new leaf tensor [ne0, ne1] F32 that aliases contiguous rows of an allocated tensor, starting at byte offset offs
 // (unlike a view it has no op, so it can be flagged as a parameter of one graph without touching the source)
 ggml_tensor * alias_rows(ggml_context * ctx, ggml_tensor * src, int64_t ne0, int64_t ne1, size_t offs);
+
+// the same for a 3D leaf [ne0, ne1, ne2]
+ggml_tensor * alias_3d(ggml_context * ctx, ggml_tensor * src, int64_t ne0, int64_t ne1, int64_t ne2, size_t offs);
 
 }  // namespace tc::detail

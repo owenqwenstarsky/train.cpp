@@ -55,8 +55,9 @@ class Qwen35 final : public Arch {
     ggml_tensor * build_layer(BuildCtx & b, int il, ggml_tensor * x) const override;
     ggml_tensor * build_output_norm(BuildCtx & b, ggml_tensor * x) const override;
     std::vector<ggml_tensor *> lora_targetable() const override;
+    std::vector<CarrySpec> carry_specs(int il) const override;
     size_t layer_graph_nodes() const override { return 256; }
-    size_t layer_work_bytes(int64_t n_tokens, int64_t n_seqs) const override;
+    size_t layer_work_bytes(int64_t n_tokens, int64_t n_past, int64_t n_seqs) const override;
 
   private:
     ggml_tensor * norm(BuildCtx & b, ggml_tensor * x, ggml_tensor * w) const;
@@ -337,14 +338,17 @@ ggml_tensor * Qwen35::build_attn(BuildCtx & b, const Qwen35Layer & L, ggml_tenso
 
     v = ggml_reshape_3d(ctx, v, hd, n_head_kv_, N);
 
+    // tokens of earlier chunks of the same sequences
+    const int64_t P = b.chunked ? b.pos0 : 0;
+
     // text positions [p, p, p, 0], p restarts for every sequence
-    ggml_tensor * pos = b.input_i32("pos", 4 * N, [T, S, N](int32_t * d) {
+    ggml_tensor * pos = b.input_i32("pos", 4 * N, [T, S, N, P](int32_t * d) {
         for (int64_t s = 0; s < S; ++s) {
             for (int64_t t = 0; t < T; ++t) {
                 const int64_t i = s * T + t;
-                d[0 * N + i] = (int32_t) t;
-                d[1 * N + i] = (int32_t) t;
-                d[2 * N + i] = (int32_t) t;
+                d[0 * N + i] = (int32_t) (P + t);
+                d[1 * N + i] = (int32_t) (P + t);
+                d[2 * N + i] = (int32_t) (P + t);
                 d[3 * N + i] = 0;
             }
         }
@@ -364,14 +368,43 @@ ggml_tensor * Qwen35::build_attn(BuildCtx & b, const Qwen35Layer & L, ggml_tenso
         return ggml_reshape_3d(ctx, ggml_cont(ctx, t), hd, T, nh * S);
     };
     ggml_tensor * q3 = to_3d(q, n_head_);
-    ggml_tensor * k3 = to_3d(k, n_head_kv_);
-    ggml_tensor * v3 = to_3d(v, n_head_kv_);
+    ggml_tensor * k3;  // [hd, T_k, n_head_kv * S]
+    ggml_tensor * vt;  // [T_k, hd, n_head_kv * S]
+    if (!b.chunked) {
+        k3 = to_3d(k, n_head_kv_);
+        vt = ggml_cont(ctx, ggml_transpose(ctx, to_3d(v, n_head_kv_)));
+    } else {
+        // carried layout [hd * n_kv, S, T]: the keys (values) of all sequences at one position are contiguous, so the
+        // keys of the earlier chunks are a prefix of the carry buffer
+        const int64_t nk = hd * n_head_kv_;
+        auto to_carry = [&](ggml_tensor * t) {
+            return ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, t, nk, T, S), 0, 2, 1, 3));
+        };
+        ggml_tensor * k_all = to_carry(k);
+        ggml_tensor * v_all = to_carry(v);
+        b.carry_out = {k_all, v_all};
+        if (P > 0) {
+            if (b.carry_in.size() != 2 || !b.carry_in[0] || !b.carry_in[1]) {
+                throw Error("qwen35: attention layer without the keys and values of the earlier chunks");
+            }
+            k_all = ggml_concat(ctx, b.carry_in[0], k_all, 2);
+            v_all = ggml_concat(ctx, b.carry_in[1], v_all, 2);
+        }
+        const int64_t Tk = P + T;
+        // [hd, n_kv, S, T_k] -> [hd, T_k, n_kv, S] and [T_k, hd, n_kv, S]
+        k3 = ggml_permute(ctx, ggml_reshape_4d(ctx, k_all, hd, n_head_kv_, S, Tk), 0, 2, 3, 1);
+        k3 = ggml_reshape_3d(ctx, ggml_cont(ctx, k3), hd, Tk, n_head_kv_ * S);
+        vt = ggml_permute(ctx, ggml_reshape_4d(ctx, v_all, hd, n_head_kv_, S, Tk), 1, 2, 3, 0);
+        vt = ggml_reshape_3d(ctx, ggml_cont(ctx, vt), Tk, hd, n_head_kv_ * S);
+    }
+    const int64_t Tk = P + T;
 
-    const int64_t mask_ne[2] = {T, T};
-    ggml_tensor * mask = b.input_f32("kq_mask", mask_ne, 2, [T](float * d) {
+    // query i (position P + i) sees keys j <= P + i
+    const int64_t mask_ne[2] = {Tk, T};
+    ggml_tensor * mask = b.input_f32("kq_mask", mask_ne, 2, [T, Tk, P](float * d) {
         for (int64_t i = 0; i < T; ++i) {
-            for (int64_t j = 0; j < T; ++j) {
-                d[i * T + j] = j <= i ? 0.0f : -INFINITY;
+            for (int64_t j = 0; j < Tk; ++j) {
+                d[i * Tk + j] = j <= P + i ? 0.0f : -INFINITY;
             }
         }
     });
@@ -379,8 +412,7 @@ ggml_tensor * Qwen35::build_attn(BuildCtx & b, const Qwen35Layer & L, ggml_tenso
     ggml_tensor * kq = b.mm_f32(k3, q3);  // [T_k, T_q, n_head * S]
     kq = ggml_soft_max_ext(ctx, kq, mask, 1.0f / sqrtf((float) hd), 0.0f);
 
-    ggml_tensor * vt  = ggml_cont(ctx, ggml_transpose(ctx, v3));  // [T, hd, n_head_kv * S]
-    ggml_tensor * kqv = b.mm_f32(vt, kq);                 // [hd, T_q, n_head * S]
+    ggml_tensor * kqv = b.mm_f32(vt, kq);  // [hd, T_q, n_head * S]
     kqv = ggml_permute(ctx, ggml_reshape_4d(ctx, kqv, hd, T, n_head_, S), 0, 2, 1, 3);  // [hd, n_head, T, S]
     kqv = ggml_cont_2d(ctx, kqv, hd * n_head_, N);
 
@@ -427,10 +459,24 @@ ggml_tensor * Qwen35::build_linear_attn(BuildCtx & b, const Qwen35Layer & L, ggm
     ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, L.ssm_dt)), L.ssm_a);
     g = ggml_reshape_4d(ctx, g, 1, n_v_heads_, T, S);
 
-    // causal depthwise conv over [zeros(conv_kernel - 1) | qkv] per sequence
+    // carried state of a chunked sequence: the recurrent state and the last conv_kernel - 1 conv inputs
+    const int64_t K1 = conv_kernel_ - 1;
+    ggml_tensor * state_in = nullptr;
+    ggml_tensor * tail_in  = nullptr;
+    if (b.chunked && !b.carry_in.empty()) {
+        if (b.carry_in.size() != 2 || !b.carry_in[0] != !b.carry_in[1]) {
+            throw Error("qwen35: invalid carried state of a delta net layer");
+        }
+        if (b.carry_in[0]) {
+            state_in = ggml_reshape_4d(ctx, b.carry_in[0], head_v_dim, head_v_dim, n_v_heads_, S);
+            tail_in  = ggml_reshape_3d(ctx, b.carry_in[1], K1, conv_dim, S);
+        }
+    }
+
+    // causal depthwise conv over [zeros(conv_kernel - 1) | qkv] per sequence (the previous chunk's inputs, when chunked)
     ggml_tensor * qkv3 = ggml_reshape_3d(ctx, ggml_is_contiguous(qkv) ? qkv : ggml_cont(ctx, qkv), conv_dim, T, S);
-    const int64_t zne[3] = {conv_kernel_ - 1, conv_dim, S};
-    ggml_tensor * conv_in = ggml_concat(ctx, b.zeros(zne, 3), ggml_transpose(ctx, qkv3), 0);
+    const int64_t zne[3] = {K1, conv_dim, S};
+    ggml_tensor * conv_in = ggml_concat(ctx, tail_in ? tail_in : b.zeros(zne, 3), ggml_transpose(ctx, qkv3), 0);
     ggml_tensor * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, L.ssm_conv1d));  // [conv_dim, T, S]
 
     const size_t es  = ggml_element_size(conv);
@@ -443,12 +489,22 @@ ggml_tensor * Qwen35::build_linear_attn(BuildCtx & b, const Qwen35Layer & L, ggm
     k = l2_norm(b, k);
 
     const int64_t sne[4] = {head_v_dim, head_v_dim, n_v_heads_, S};
-    ggml_tensor * state = b.zeros(sne, 4);
+    ggml_tensor * state = state_in ? state_in : b.zeros(sne, 4);
 
     ggml_tensor * res = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
     ggml_tensor * out = ggml_view_4d(ctx, res, head_v_dim, n_v_heads_, T, S, ggml_row_size(res->type, head_v_dim),
                                      ggml_row_size(res->type, head_v_dim * n_v_heads_),
                                      ggml_row_size(res->type, head_v_dim * n_v_heads_ * T), 0);
+
+    if (b.chunked) {
+        // the final state follows the outputs in res; the next chunk's conv window is the last K1 columns of conv_in
+        const int64_t n_state = head_v_dim * head_v_dim * n_v_heads_;
+        ggml_tensor * state_out = ggml_view_2d(ctx, res, n_state, S, ggml_row_size(res->type, n_state),
+                                               ggml_row_size(res->type, head_v_dim * n_v_heads_ * T * S));
+        ggml_tensor * tail_out = ggml_view_3d(ctx, conv_in, K1, conv_dim, S, conv_in->nb[1], conv_in->nb[2], T * conv_in->nb[0]);
+        tail_out = ggml_reshape_2d(ctx, ggml_cont(ctx, tail_out), K1 * conv_dim, S);
+        b.carry_out = {state_out, tail_out};
+    }
 
     ggml_tensor * z4 = ggml_view_4d(ctx, z, head_v_dim, n_v_heads_, T, S, ggml_row_size(z->type, head_v_dim), z->nb[1],
                                     z->nb[1] * T, z_offs);
@@ -470,8 +526,18 @@ std::vector<ggml_tensor *> Qwen35::lora_targetable() const {
     return out;
 }
 
-size_t Qwen35::layer_work_bytes(int64_t n_tokens, int64_t n_seqs) const {
+std::vector<CarrySpec> Qwen35::carry_specs(int il) const {
+    const Qwen35Layer & L = layers_.at(il);
+    if (L.recurrent) {
+        const int64_t conv_dim = 2 * d_state_ * n_k_heads_ + d_inner_;
+        return {{CarryKind::Replace, d_state_ * d_state_ * n_v_heads_}, {CarryKind::Replace, (conv_kernel_ - 1) * conv_dim}};
+    }
+    return {{CarryKind::Append, head_dim_ * n_head_kv_}, {CarryKind::Append, head_dim_ * n_head_kv_}};
+}
+
+size_t Qwen35::layer_work_bytes(int64_t n_tokens, int64_t n_past, int64_t n_seqs) const {
     const int64_t N = n_tokens * n_seqs;
+    const int64_t n_keys = n_past + n_tokens;
     const int64_t conv_dim = 2 * d_state_ * n_k_heads_ + d_inner_;
     // widest per-token activations of a layer, each kept a few times (forward, gradient, temporaries)
     const int64_t per_token = std::max<int64_t>({n_head_ * head_dim_ * 2 + 2 * n_head_kv_ * head_dim_, 2 * conv_dim + 2 * d_inner_,
@@ -479,7 +545,11 @@ size_t Qwen35::layer_work_bytes(int64_t n_tokens, int64_t n_seqs) const {
                               6 * n_embd_;
     size_t bytes = (size_t) N * per_token * sizeof(float) * 6;
     // attention scores, softmax and their gradients
-    bytes += (size_t) n_tokens * n_tokens * n_head_ * n_seqs * sizeof(float) * 4;
+    bytes += (size_t) n_keys * n_tokens * n_head_ * n_seqs * sizeof(float) * 4;
+    if (n_past > 0) {
+        // keys and values of all positions, concatenated and permuted, and their gradients
+        bytes += (size_t) n_keys * n_seqs * 2 * head_dim_ * n_head_kv_ * sizeof(float) * 4;
+    }
     // delta net backward checkpoints and gradients of the state
     const int64_t n_ck = (n_tokens + 63) / 64;
     bytes += (size_t) (n_ck + 65) * d_state_ * d_state_ * sizeof(float) * 16;

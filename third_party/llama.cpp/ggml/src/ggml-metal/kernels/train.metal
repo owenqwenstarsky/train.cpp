@@ -265,6 +265,7 @@ kernel void kernel_gated_delta_net_back_impl(
         device const char * b,
         device const char * st,
         device const char * gr,
+        device const char * gs,
         device       char * dst,
         device       char * tmp,
         threadgroup float * red [[threadgroup(0)]],
@@ -303,6 +304,7 @@ kernel void kernel_gated_delta_net_back_impl(
     device float * dv_base = dk_base + n_qk;
     device float * dg_base = dv_base + n_v;
     device float * db_base = dg_base + n_g;
+    device float * ds_base = db_base + n_g; // gradient of the initial state, when need_ds
 
     // per value head dq and dk (reduced over the value heads of a key head afterwards)
     device float * dqv_base = (device float *) tmp + (uint64_t) H_v*args.NS*(args.n_ck + C)*SS;
@@ -327,10 +329,20 @@ kernel void kernel_gated_delta_net_back_impl(
         gdnb_step<S>(w, TC_K(t), TC_V(t), exp(TC_G(t)), TC_B(t), j0, tiisg);
     }
 
+    // gradient of the state after the last token
     float dsm[R][NC];
-    FOR_UNROLL (short r = 0; r < R; ++r) {
-        FOR_UNROLL (short c = 0; c < NC; ++c) {
-            dsm[r][c] = 0.0f;
+    if (args.has_gs) {
+        device const float * gsp = (device const float *) gs + (uint64_t) (s*H_v + iv)*SS;
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                dsm[r][c] = gsp[(j0 + r)*S + tiisg + 32*c];
+            }
+        }
+    } else {
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                dsm[r][c] = 0.0f;
+            }
         }
     }
 
@@ -466,6 +478,16 @@ kernel void kernel_gated_delta_net_back_impl(
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // dsm is now the gradient of the state before the first token
+    if (args.need_ds) {
+        device float * dsp = ds_base + (uint64_t) (s*H_v + iv)*SS;
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                dsp[(j0 + r)*S + tiisg + 32*c] = dsm[r][c];
+            }
         }
     }
 

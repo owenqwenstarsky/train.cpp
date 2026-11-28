@@ -39,10 +39,14 @@ void set_loss_grad_one(ggml_cgraph * gb, ggml_tensor * loss) {
 }
 
 ggml_tensor * alias_rows(ggml_context * ctx, ggml_tensor * src, int64_t ne0, int64_t ne1, size_t offs) {
+    return alias_3d(ctx, src, ne0, ne1, 1, offs);
+}
+
+ggml_tensor * alias_3d(ggml_context * ctx, ggml_tensor * src, int64_t ne0, int64_t ne1, int64_t ne2, size_t offs) {
     if (!src->buffer || !src->data || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src)) {
         throw Error("alias_rows needs an allocated contiguous F32 tensor");
     }
-    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    ggml_tensor * t = ne2 == 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1) : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
     if (offs + ggml_nbytes(t) > ggml_nbytes(src)) {
         throw Error("alias_rows out of bounds");
     }
