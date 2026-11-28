@@ -17,7 +17,7 @@ Decisions already made with the user:
 | Output | GGUF LoRA adapter (llama.cpp-compatible) |
 | Interface | C++ library (`libtraincpp`) plus a CLI (`traincpp`) |
 | ggml patches | Commits on a branch of a GitHub fork of `ggml-org/llama.cpp`, pinned as a submodule |
-| Chat-format loss | Train on every assistant turn of the conversation as the chat template renders it |
+| Chat-format loss | Train on every assistant turn (including thinking and tool calls) in the context the chat template gives it at inference |
 | Golden reference | Optional `scripts/ref` PyTorch tool that generates checked-in gradient fixtures; Python is never run by `ctest` |
 | Prior-art forks (qvac, CambrianTech) | Read for reference only; we write our own kernels and attribute anything we borrow |
 
@@ -37,6 +37,12 @@ currently sit uncommitted in the submodule working tree), the license (MIT assum
 
 Changes from the plan below, found during implementation:
 - Chat masks use ChatML span detection rather than incremental-render diffing (§7).
+- Chat data supports tool calling and agent traces (OpenAI `tools`, `tool_calls`, tool messages, per-turn
+  `weight`), rendered through llama.cpp's `common_chat_templates_apply` as llama-server renders them. Earlier
+  assistant turns no longer train as the full conversation renders them: Qwen3.5 drops their reasoning
+  there, a form the model never generates at inference (its generation prompt always opens `<think>`).
+  `--chat-context exact` (default) trains each turn in its inference context and splits a conversation
+  where needed; `single` keeps the previous behaviour (§7). `traincpp render` shows the samples.
 - P3 needed no new flag. The LoRA and attention matmuls set `ggml_prec_set_src(GGML_PREC_F32)`, which
   makes Metal pick its existing F32-staged kernels. Base-weight matmuls keep the fast path.
 - P7 is two ops: `CROSS_ENTROPY_LOSS_SPARSE` (per-row loss) and `CROSS_ENTROPY_LOSS_SPARSE_BACK`. The
@@ -461,13 +467,17 @@ independent implementation. It runs only when we regenerate fixtures, never as p
 **Inputs:** a local JSONL file. One format per file, auto-detected or set explicitly:
 - `{"text": "..."}`: loss on all tokens.
 - `{"prompt": "...", "completion": "..."}`: loss on the completion only.
-- `{"messages": [{"role": ..., "content": ..., "reasoning_content"?: ...}, ...]}`: rendered with the GGUF's
-  `tokenizer.chat_template` through llama-common. Loss goes on **every assistant turn** as the template renders the full
-  conversation. Qwen3.5's template keeps `<think>` reasoning only for turns after the last user message,
-  so earlier assistant turns train without their reasoning, which matches what the model sees at
-  inference. Assistant spans are found in the rendered tokens: from after `<|im_start|>assistant\n`
-  through the closing `<|im_end|>`. Message text is tokenized without special-token parsing, so special
-  tokens typed by a user stay text. Chat data needs a ChatML template; other templates are rejected.
+- `{"messages": [...], "tools": [...]}` in the OpenAI format (roles system/user/assistant/tool,
+  `reasoning_content`, `tool_calls`, `tool_call_id`, per-turn `weight`): rendered with the GGUF's
+  `tokenizer.chat_template` through llama-common's `common_chat_templates_apply`, as llama-server renders a
+  request. Loss goes on **every trained assistant turn** (thinking, text and tool calls). Qwen3.5's
+  template keeps `<think>` reasoning only for turns after the last user message, so with
+  `--chat-context exact` (default) each trained turn is a target in the rendering of the conversation up
+  to that turn, its inference context; a conversation splits into one sample per such context.
+  `--chat-context single` renders the conversation once. Assistant spans are found in the rendered
+  tokens: from after `<|im_start|>assistant\n` through the closing `<|im_end|>`, matched one to one with
+  the assistant messages. Message text is tokenized without control-token parsing, so special tokens
+  typed by a user stay text. Chat data needs a ChatML template; other templates are rejected.
 
 **Tokenization**
 - Uses libllama vocab-only from the base GGUF itself, so the tokenizer can't mismatch the model.

@@ -1,10 +1,11 @@
-// traincpp command line: info, audit, train, eval
+// traincpp command line: info, audit, train, eval, render
 
 #include "traincpp/traincpp.h"
 
 #include <nlohmann/json.hpp>
 
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <csignal>
@@ -45,6 +46,7 @@ const Flag k_flags[] = {
     {"data", "PATH", "training (or evaluation) data, JSONL"},
     {"eval", "PATH", "evaluation data for train, JSONL"},
     {"format", "NAME", "auto | text | prompt-completion | chat (default auto)"},
+    {"chat-context", "NAME", "exact | single: how conversations become samples (default exact)"},
     {"out", "PATH", "output adapter GGUF"},
     {"adapter", "PATH", "adapter GGUF to evaluate"},
     {"rank", "N", "LoRA rank (default 16)"},
@@ -73,6 +75,8 @@ const Flag k_flags[] = {
     {"cache-dir", "PATH", "tokenized dataset cache (default .cache/traincpp, 'none' disables)"},
     {"adapter-dtype", "NAME", "f32 | f16 (default f32)"},
     {"log-every", "N", "print every N steps (default 1)"},
+    {"line", "N", "render: first line of the data file to show (default 1)"},
+    {"count", "N", "render: number of lines to show (default 1)"},
     {"verbose", nullptr, "debug logging"},
     {"quiet", nullptr, "warnings and errors only"},
 };
@@ -312,6 +316,8 @@ tc::DatasetOptions dataset_options(const Options & o) {
     d.format     = tc::parse_data_format(o.str("format", "auto"));
     d.max_tokens = o.integer("seq-len", 2048) + 1;  // seq-len inputs plus the last target
     d.drop_long  = o.flag("drop-long");
+    d.chat_context = tc::parse_chat_context(o.str("chat-context", "exact"));
+    d.n_threads  = (int) o.integer("threads", 0);
     const std::string cache = o.str("cache-dir", ".cache/traincpp");
     d.cache_dir  = cache == "none" ? "" : cache;
     return d;
@@ -349,7 +355,8 @@ void print_usage() {
            "  info   --model M [--targets ...] [--rank R] [--seq-len N] [--micro-batch B]\n"
            "  audit  --model M [--backend metal|cpu] [--targets ...] [--seq-len N] [--micro-batch B]\n"
            "  train  --model M --data D --out A [options]\n"
-           "  eval   --model M --data D [--adapter A]\n\n"
+           "  eval   --model M --data D [--adapter A]\n"
+           "  render --model M --data D [--line N] [--count K]   show samples with their target tokens marked\n\n"
            "options:\n");
     for (const auto & f : k_flags) {
         std::string s = std::string("--") + f.name + (f.arg ? std::string(" ") + f.arg : "");
@@ -605,6 +612,85 @@ int cmd_train(const Options & o) {
     return 0;
 }
 
+//
+// render
+//
+
+int cmd_render(const Options & o) {
+    const std::string path = o.req("data");
+    auto tok = tc::Tokenizer::load(o.req("model"));
+    const auto d = dataset_options(o);
+    const int64_t first = o.integer("line", 1);
+    const int64_t count = o.integer("count", 1);
+    if (first < 1 || count < 1) {
+        throw tc::Error("--line and --count must be positive");
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw tc::Error("cannot open dataset '" + path + "'");
+    }
+    // targets are shown in green on a terminal, between ⟦ and ⟧ otherwise
+    const bool color = isatty(fileno(stdout));
+    const char * mark_open  = color ? "\x1b[32m" : "\xe2\x9f\xa6";
+    const char * mark_close = color ? "\x1b[0m" : "\xe2\x9f\xa7";
+
+    tc::DataFormat fmt = d.format;
+    std::string line;
+    int64_t line_no = 0, shown = 0;
+    while (shown < count && std::getline(in, line)) {
+        ++line_no;
+        if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
+            continue;
+        }
+        if (fmt == tc::DataFormat::Auto) {
+            fmt = tc::detect_line_format(line);  // from the first line, as in training
+        }
+        if (line_no < first) {
+            continue;
+        }
+        ++shown;
+        std::vector<tc::Sample> samples;
+        try {
+            samples = tc::make_line_samples(line, fmt, *tok, d, line_no);
+        } catch (const tc::Error & e) {
+            throw tc::Error(path + ": " + e.what());
+        }
+        if (samples.empty()) {
+            printf("== line %lld: no trained assistant turn, skipped in training\n\n", (long long) line_no);
+            continue;
+        }
+        for (size_t k = 0; k < samples.size(); ++k) {
+            const auto & s = samples[k];
+            int64_t n_targets = 0;
+            for (size_t i = 1; i < s.mask.size(); ++i) {
+                n_targets += s.mask[i] != 0;
+            }
+            std::string note;
+            if ((int64_t) s.tokens.size() > d.max_tokens) {
+                note = d.drop_long ? ", longer than --seq-len: dropped" : ", longer than --seq-len: truncated";
+            }
+            printf("== line %lld, sample %zu/%zu: %zu tokens, %lld targets%s\n", (long long) line_no, k + 1,
+                   samples.size(), s.tokens.size(), (long long) n_targets, note.c_str());
+            std::string out;
+            for (size_t i = 0; i < s.tokens.size();) {
+                size_t j = i;
+                while (j < s.tokens.size() && s.mask[j] == s.mask[i]) {
+                    ++j;
+                }
+                const std::string text = tok->detokenize(std::vector<int32_t>(s.tokens.begin() + (long) i,
+                                                                               s.tokens.begin() + (long) j));
+                out += s.mask[i] ? mark_open + text + mark_close : text;
+                i = j;
+            }
+            printf("%s\n\n", out.c_str());
+        }
+    }
+    if (shown == 0) {
+        throw tc::Error(path + " has no sample at line " + std::to_string(first) + " or after it");
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -631,6 +717,9 @@ int main(int argc, char ** argv) {
         }
         if (cmd == "eval") {
             return cmd_eval(o);
+        }
+        if (cmd == "render") {
+            return cmd_render(o);
         }
         fprintf(stderr, "unknown command '%s'\n\n", cmd.c_str());
         print_usage();

@@ -4,6 +4,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 int main(int argc, char ** argv) {
@@ -44,10 +46,20 @@ int main(int argc, char ** argv) {
             o.tied_output = false;
         } else if (a == "--mtp") {
             o.mtp = true;
+        } else if (a == "--chat-template") {
+            const std::string path = next();
+            std::ifstream in(path, std::ios::binary);
+            if (!in) {
+                fprintf(stderr, "cannot read %s\n", path.c_str());
+                return 1;
+            }
+            std::stringstream ss;
+            ss << in.rdbuf();
+            o.chat_template = ss.str();
         } else {
             fprintf(stderr,
                     "usage: make-tiny-model --out PATH [--layers N] [--seed N] [--type f32|f16|q8_0|q4_K|...] [--fused] "
-                    "[--untied] [--mtp]\n");
+                    "[--untied] [--mtp] [--chat-template JINJA_FILE]\n");
             return a == "-h" || a == "--help" ? 0 : 1;
         }
     }

@@ -22,8 +22,10 @@ llama-cli -m Qwen3.5-2B-Q4_K_M.gguf --lora adapter.gguf
 ```
 
 Training data is JSONL: `{"text": ...}`, `{"prompt": ..., "completion": ...}` or chat
-`{"messages": [...]}`, rendered with the model's own chat template. Chat data trains on every assistant
-turn.
+`{"messages": [...], "tools": [...]}` in the OpenAI format, rendered with the model's own chat template
+as llama-server renders it. Chat data trains on every assistant turn, including thinking and tool calls,
+so agent traces with tool definitions, tool calls and tool results train as they run at inference.
+`traincpp render` shows exactly which tokens a sample trains on.
 
 - [docs/USAGE.md](docs/USAGE.md): CLI, data formats, LoRA targets, memory, library API
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how a training step runs, the ggml patch set, the tests

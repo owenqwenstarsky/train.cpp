@@ -35,6 +35,7 @@ traincpp info  --model M                          # architecture, tensor types, 
 traincpp audit --model M [--backend metal|cpu]    # which training ops the backend can run
 traincpp train --model M --data D --out A [options]
 traincpp eval  --model M --data D [--adapter A]
+traincpp render --model M --data D [--line N] [--count K]   # samples of the data with their targets marked
 ```
 
 `traincpp --help` lists every option. The most important ones:
@@ -45,6 +46,7 @@ traincpp eval  --model M --data D [--adapter A]
 | `--rank`, `--alpha` | 16, 32 | LoRA rank and alpha. The adapter scale is `alpha / rank` |
 | `--targets`, `--exclude` | all | comma separated patterns, see below |
 | `--seq-len` | 2048 | longer samples are truncated (or dropped with `--drop-long`) |
+| `--chat-context` | exact | how conversations become samples, see [Chat data](#chat-data) |
 | `--micro-batch` | 1 | sequences per forward/backward pass |
 | `--grad-accum` | 1 | micro-batches per optimizer step |
 | `--lr`, `--schedule`, `--warmup`, `--min-lr-ratio` | 2e-4, cosine, 0, 0 | learning rate schedule |
@@ -55,6 +57,7 @@ traincpp eval  --model M --data D [--adapter A]
 | `--save-every`, `--checkpoint-dir` | 0, none | periodic checkpoints |
 | `--resume` | none | continue from a checkpoint directory |
 | `--adapter-dtype` | f32 | `f32` or `f16` adapter file |
+| `--threads` | performance cores | CPU threads; data loading uses all hardware threads unless this is set |
 
 Options can also come from a JSON file given with `--config`. Keys are the option names with `-` or `_`
 (`{"seq_len": 1024, "lr": 1e-4}`). Options on the command line take precedence.
@@ -108,17 +111,74 @@ A JSONL file with one sample per line. The format is detected from the first lin
 |---|---|---|
 | `text` | `{"text": "..."}` | every token (an end-of-sequence token is appended) |
 | `prompt-completion` | `{"prompt": "...", "completion": "..."}` | the completion, rendered as one user/assistant exchange |
-| `chat` | `{"messages": [{"role": "user", "content": "..."}, ...]}` | every assistant turn, including its `<|im_end|>` |
+| `chat` | `{"messages": [...], "tools": [...]}`, see [Chat data](#chat-data) | every trained assistant turn (thinking, text and tool calls), including its `<|im_end|>` |
 
-- Chat samples are rendered with the model's own chat template (`tokenizer.chat_template` in the GGUF).
-  `content` can be a string or a list of `{"type": "text", "text": ...}` parts.
-  `reasoning_content` is passed to the template as well.
-- Special-token text inside messages (`<|im_end|>` typed by a user) stays plain text.
-- Samples without any target token, and samples with fewer than 2 tokens, are skipped and counted in the
-  summary line.
+- Special-token text inside messages (`<|im_end|>` typed by a user) stays plain text. Tokens the vocabulary
+  marks as user-defined rather than control tokens (`<think>`, `<tool_call>` in Qwen3.5) are matched in
+  message text too, as llama.cpp does at inference.
+- Samples without any target token, samples with fewer than 2 tokens and conversations without a
+  trained assistant turn are skipped and counted in the summary line.
 - Tokenized data is cached under `.cache/traincpp` (`--cache-dir`, `none` disables the cache). The cache
   key covers the file contents, the tokenizer and the options.
 - Errors name the file and line.
+- Lines are rendered and tokenized in parallel; the samples keep the file order.
+
+### Chat data
+
+Chat lines use the OpenAI chat format. They are rendered with the model's own chat template
+(`tokenizer.chat_template` in the GGUF) through llama.cpp's template code, the way llama-server renders
+a request, so the model trains on the same text it sees at inference: the tool definitions block in the
+system prompt, the template's tool call syntax, `<tool_response>` blocks and `<think>` blocks.
+
+```json
+{"messages": [
+   {"role": "system", "content": "You are a coding agent."},
+   {"role": "user", "content": "How many lines are in notes.txt?"},
+   {"role": "assistant", "reasoning_content": "Count them with wc.", "content": null,
+    "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": {"command": "wc -l notes.txt"}}}]},
+   {"role": "tool", "tool_call_id": "c1", "content": "12 notes.txt"},
+   {"role": "assistant", "content": "notes.txt has 12 lines."}],
+ "tools": [{"type": "function", "function": {"name": "bash", "description": "run a shell command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]}
+```
+
+(one line in the file; wrapped here for reading)
+
+- Roles: `system`, `user`, `assistant`, `tool` (and `developer`, which the template treats as `system`).
+- `content` is a string, a list of `{"type": "text", "text": ...}` parts, or `null`.
+- `reasoning_content` is the thinking text of an assistant turn.
+- `tool_calls` on assistant messages: `function.arguments` is a JSON object or a string holding one.
+  Arguments and schemas keep their key order, which shows in the rendered text.
+- `tool_call_id` and `name` on tool messages are passed to the template (Qwen3.5 does not show them).
+- `tools` (per line, optional): the function definitions available in that conversation.
+- `"weight": 0` on an assistant message keeps that turn as context without training on it (`1`, the
+  default, trains it). Use it for failed attempts or turns you do not want to imitate.
+
+The loss covers every trained assistant turn: everything after `<|im_start|>assistant\n` through the
+closing `<|im_end|>`, which includes the thinking block and the tool calls. System and user turns, tool
+results and the tool definitions are context only.
+
+**`--chat-context`.** At inference, each assistant turn is generated after the rendering of the
+conversation so far. Some templates render earlier turns differently once more messages follow: Qwen3.5
+drops the thinking block of every assistant turn before the last user message. Rendering a whole
+multi-turn conversation once would then train those earlier turns without their thinking, in a form the
+model never produces at inference.
+
+- `exact` (default): every trained turn is a target in exactly the context it has at inference. A
+  conversation is split into several samples where the rendering differs. With Qwen3.5 that is one
+  sample per user message that has trained turns after it; an agent run with one user message and any
+  number of tool calls stays one sample. Templates that render history unchanged always give one sample.
+  The split samples repeat the earlier conversation as context, and the line costs one template render
+  per trained turn (about 0.5 s for a 100-turn agent run on one core).
+- `single`: one rendering of the whole conversation, every trained turn a target as rendered there.
+
+Trailing messages after the last trained assistant turn are not rendered with `exact`, since they hold
+no targets.
+
+`traincpp render --model M --data D --line N` prints the samples of line `N` (`--count K` for more lines)
+as they are trained: the rendered text with the target tokens in green on a terminal, between `⟦` and
+`⟧` otherwise. Use it to check a dataset before a long run.
 
 Batches are formed from samples of similar length and padded on the right. Padding is excluded from the
 loss. The loss is the mean over all target tokens of an optimizer step.
@@ -168,14 +228,21 @@ for (int64_t s = 0; s < tcfg.max_steps; ++s) {
 adapter->save_gguf("my-adapter.gguf");
 ```
 
+Chat rendering: `Tokenizer::apply_chat(messages, tools)` renders one conversation and
+`Tokenizer::chat_samples(messages, tools, ChatContext::Exact)` gives its samples; `tc::make_line_samples`
+turns one JSONL line into samples.
+
 Other entry points: `Trainer::evaluate`, `Trainer::save_state` / `load_state`, `LoraAdapter::load_gguf`,
 `tc::estimate_memory`, `tc::audit_training_graph` and `tc::check_model_supported`. Errors are reported as
 `tc::Error` exceptions.
 
 ## Test models
 
-`make-tiny-model --out tiny.gguf [--layers N] [--type q4_K] [--fused] [--untied] [--mtp] [--seed N]`
+`make-tiny-model --out tiny.gguf [--layers N] [--type q4_K] [--fused] [--untied] [--mtp] [--seed N]
+[--chat-template FILE]`
 writes a small random Qwen3.5 model (hidden size 256, real head sizes) with a byte-level vocabulary.
 Use it to try the tools without downloading a model. With tied embeddings (the default) the random
 model gives its input token a very large logit, so losses on real text start far above `log(n_vocab)`;
-`--untied` gives a model whose initial loss is close to `log(n_vocab)`.
+`--untied` gives a model whose initial loss is close to `log(n_vocab)`. `--chat-template` sets the
+model's chat template from a Jinja file, for example
+`third_party/llama.cpp/models/templates/Qwen3.5-4B.jinja` to try tool calling data with `render`.

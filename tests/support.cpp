@@ -33,11 +33,11 @@ struct TempDir {
 
 std::string key_of(const tc::tiny::TinyModelOptions & o) {
     char buf[512];
-    snprintf(buf, sizeof(buf), "L%d-E%d-F%d-H%d-%d-%d-r%d-k%d-v%d-s%d-c%d-fa%d-fs%d-t%d-m%d-ra%d-w%d-e%d-rt%d-seed%llu-sc%g",
+    snprintf(buf, sizeof(buf), "L%d-E%d-F%d-H%d-%d-%d-r%d-k%d-v%d-s%d-c%d-fa%d-fs%d-t%d-m%d-ra%d-w%d-e%d-rt%d-seed%llu-sc%g-",
              o.n_layer, o.n_embd, o.n_ff, o.n_head, o.n_head_kv, o.head_dim, o.n_rot, o.n_k_heads, o.n_v_heads, o.d_state,
              o.conv_kernel, o.fused_attn_qkv, o.fused_ssm, o.tied_output, o.mtp, o.recurrent_layers_array,
              (int) o.weight_type, (int) o.embd_type, (int) o.roundtrip_type, (unsigned long long) o.seed, (double) o.init_scale);
-    return buf;
+    return buf + o.chat_template;
 }
 
 }  // namespace

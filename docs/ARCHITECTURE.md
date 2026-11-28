@@ -82,13 +82,27 @@ third_party/
 
 **Data** (`data/`)
 - `Tokenizer` loads the GGUF vocabulary through libllama (vocab only), so tokenization matches inference.
-- Chat samples are rendered with the GGUF chat template through llama.cpp's Jinja runtime. Assistant
-  spans are found in the rendered tokens. A span starts after `<|im_start|>assistant\n` and runs through
-  the closing `<|im_end|>`, so every assistant turn is a target. Message text is tokenized without
-  special-token parsing, so special-token text typed by a user stays plain text. Templates without
-  ChatML tokens are rejected for chat data.
+- Chat samples are rendered with the GGUF chat template through llama.cpp's `common_chat_templates_apply`,
+  the function llama-server uses, with the messages (including tool calls, tool call ids and reasoning)
+  and the tool definitions mapped to llama.cpp's structs. The loader parses JSON with key order kept,
+  as llama-server does, since argument and schema key order shows in the rendering.
+- Assistant spans are found in the rendered tokens. A span starts after `<|im_start|>assistant\n` and
+  runs through the closing `<|im_end|>`. The k-th span belongs to the k-th assistant message (a template
+  that renders a different number of assistant turns is an error), and the spans of trained messages
+  (`"weight"` not 0) are targets. Message text is tokenized without parsing control tokens, so
+  `<|im_end|>` typed by a user stays plain text. Templates without ChatML tokens are rejected for chat
+  data.
+- `ChatContext::Exact` places every trained turn in the context it has at inference. Going backwards
+  from the last trained turn, each trained turn `i` renders messages `[0, i]`. It joins the current
+  sample when that rendering tokenizes as a prefix of the sample's rendering (equal template parts, then
+  equal tokens of the last part up to its last `<|im_end|>`); otherwise it starts a new sample. With
+  Qwen3.5, which drops the reasoning of turns before the last user message, this splits a conversation
+  at user messages and keeps a tool loop in one sample. `ChatContext::Single` renders the conversation
+  once.
 - `load_jsonl_dataset` handles the text, prompt-completion and chat formats, truncation or dropping, and
-  a binary cache keyed by the file contents, the options and a tokenizer fingerprint.
+  a binary cache keyed by the file contents, the options and a tokenizer fingerprint (which includes the
+  chat template source). Lines are rendered and tokenized on a thread pool; results keep the file order
+  and the first error in file order is reported.
 - `Batcher` sorts samples by length within windows of `64 * micro_batch`, shuffles the resulting batches
   every epoch with a seed derived from the epoch, pads on the right and shifts labels by one token. Its
   `(epoch, position)` state makes resumed runs see the same data.
@@ -129,12 +143,12 @@ second kernel.
 | Suite | What it checks |
 |---|---|
 | `model` | summaries, quantized mmap, rejection of unsupported files, target patterns, memory estimate |
-| `data` | tokenizer, chat masks, formats, truncation, error line numbers, cache, batching, resumable order |
+| `data` | tokenizer, chat masks, tool calls and tool definitions with the real Qwen3.5 template, turn weights, exact chat contexts, formats, truncation, error line numbers, cache, parallel loading, batching, resumable order |
 | `forward` | our logits vs libllama on tiny models (CPU and Metal, F32 and quantized, fused and unfused) |
 | `grad` | LoRA gradients vs finite differences; checkpointed vs single-graph autodiff; head-chunk and accumulation invariance; quantized vs dequantized base; Metal vs CPU |
 | `train` | overfitting, the AdamW step, the schedule, exact resume, adapter round trip, libllama logits with our adapter, masked loss |
 | `ops` | each training op: CPU vs naive references, Metal vs CPU, and zero unsupported ops on Metal |
-| `cli` | make a tiny model, train with checkpoints, resume (identical adapter), evaluate |
+| `cli` | make a tiny model, train with checkpoints, resume (identical adapter), evaluate; render and train tool calling data with the Qwen3.5 template |
 
 The tiny models are random Qwen3.5 files written by `traincpp-tiny`, with the real head sizes and a
 byte-level vocabulary that libllama can load. Set `TRAINCPP_TEST_NO_METAL=1` to run the CPU paths only.
