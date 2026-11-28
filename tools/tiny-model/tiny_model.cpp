@@ -200,7 +200,7 @@ int write_tiny_model(const std::string & path, const TinyModelOptions & o) {
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", (uint32_t) tv.im_end);
     gguf_set_val_u32(g, "tokenizer.ggml.padding_token_id", (uint32_t) tv.endoftext);
     gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
-    gguf_set_val_str(g, "tokenizer.chat_template", k_chat_template);
+    gguf_set_val_str(g, "tokenizer.chat_template", o.chat_template.empty() ? k_chat_template : o.chat_template.c_str());
 
     const int64_t n_vocab   = (int64_t) tokens.size();
     const int64_t E         = o.n_embd;

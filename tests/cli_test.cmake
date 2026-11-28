@@ -1,9 +1,11 @@
 # end-to-end test of the command line tools:
-# make a tiny model, train with checkpoints, resume from a checkpoint, evaluate
+# make a tiny model, train with checkpoints, resume from a checkpoint, evaluate, then train on tool calling data with
+# the Qwen3.5 chat template and render it
 #
-# cmake -DMAKE_TINY=<exe> -DTRAINCPP=<exe> -DDATA=<jsonl> -DWORK=<dir> -P cli_test.cmake
+# cmake -DMAKE_TINY=<exe> -DTRAINCPP=<exe> -DDATA=<jsonl> -DAGENTIC_DATA=<jsonl> -DQWEN35_TEMPLATE=<jinja> -DWORK=<dir>
+#       -P cli_test.cmake
 
-foreach (var MAKE_TINY TRAINCPP DATA WORK)
+foreach (var MAKE_TINY TRAINCPP DATA AGENTIC_DATA QWEN35_TEMPLATE WORK)
     if (NOT DEFINED ${var})
         message(FATAL_ERROR "${var} is not set")
     endif()
@@ -76,4 +78,23 @@ execute_process(COMMAND "${TRAINCPP}" train --model "${MODEL}" --data "${WORK}/m
                         --backend cpu --steps 1 RESULT_VARIABLE rc ERROR_VARIABLE err OUTPUT_QUIET)
 if (rc EQUAL 0)
     message(FATAL_ERROR "training on a missing file succeeded")
+endif()
+
+# tool calling data with the Qwen3.5 chat template
+set(QMODEL "${WORK}/qwen-template.gguf")
+run_step("make-tiny-model qwen" "${MAKE_TINY}" --out "${QMODEL}" --untied --layers 1 --chat-template "${QWEN35_TEMPLATE}")
+run_step("render" "${TRAINCPP}" render --model "${QMODEL}" --data "${AGENTIC_DATA}" --line 2 --quiet)
+foreach (expected "== line 2, sample 1/2" "== line 2, sample 2/2" "<tool_call>\n<function=read_file>"
+                  "<tool_response>\n- buy milk")
+    string(FIND "${LAST_OUTPUT}" "${expected}" pos)
+    if (pos EQUAL -1)
+        message(FATAL_ERROR "render output lacks '${expected}':\n${LAST_OUTPUT}")
+    endif()
+endforeach()
+run_step("train tools" "${TRAINCPP}" train --model "${QMODEL}" --data "${AGENTIC_DATA}" --out "${WORK}/tools.gguf"
+         --backend cpu --threads 2 --rank 4 --seq-len 1536 --steps 2 --cache-dir none --quiet)
+require_file("${WORK}/tools.gguf")
+string(REGEX MATCH "data [^\n]*: ([0-9]+) samples" _ "${LAST_OUTPUT}")
+if (NOT CMAKE_MATCH_1 EQUAL 5)
+    message(FATAL_ERROR "expected 5 samples from the tool calling data:\n${LAST_OUTPUT}")
 endif()

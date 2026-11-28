@@ -37,6 +37,7 @@ struct TinyModelOptions {
     ggml_type roundtrip_type = GGML_TYPE_COUNT;
     uint64_t  seed        = 1;
     float     init_scale  = 1.0f;           // multiplies the default weight scale 1/sqrt(n_in)
+    std::string chat_template;              // tokenizer.chat_template, empty = a plain ChatML template
 };
 
 // returns the number of tokens in the vocabulary
