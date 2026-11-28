@@ -1,0 +1,13 @@
+# build trees
+/build/
+/build-*/
+out/
+# tokenized dataset cache (traincpp --cache-dir default)
+/.cache/
+
+# python environments of scripts/ref
+.venv/
+__pycache__/
+
+# models
+/*.gguf

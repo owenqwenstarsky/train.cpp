@@ -1,0 +1,12 @@
+{"messages": [{"role": "system", "content": "answer briefly"}, {"role": "user", "content": "what is 2 + 2?"}, {"role": "assistant", "content": "4"}]}
+{"messages": [{"role": "user", "content": "name a color"}, {"role": "assistant", "content": "blue"}, {"role": "user", "content": "thanks"}, {"role": "assistant", "content": "you are welcome"}]}
+{"messages": [{"role": "user", "content": "say hello"}, {"role": "assistant", "content": "hello"}]}
+{"messages": [{"role": "system", "content": "answer briefly"}, {"role": "user", "content": "what is the capital of france?"}, {"role": "assistant", "content": "paris"}]}
+{"messages": [{"role": "user", "content": "spell cat backwards"}, {"role": "assistant", "content": "tac"}]}
+{"messages": [{"role": "user", "content": "what is 3 * 3?"}, {"role": "assistant", "content": "9"}, {"role": "user", "content": "thanks"}, {"role": "assistant", "content": "you are welcome"}]}
+{"messages": [{"role": "system", "content": "answer briefly"}, {"role": "user", "content": "name an animal that barks"}, {"role": "assistant", "content": "a dog"}]}
+{"messages": [{"role": "user", "content": "what comes after monday?"}, {"role": "assistant", "content": "tuesday"}]}
+{"messages": [{"role": "user", "content": "is the sun hot?"}, {"role": "assistant", "content": "yes, very hot"}]}
+{"messages": [{"role": "system", "content": "answer briefly"}, {"role": "user", "content": "count to three"}, {"role": "assistant", "content": "one, two, three"}, {"role": "user", "content": "thanks"}, {"role": "assistant", "content": "you are welcome"}]}
+{"messages": [{"role": "user", "content": "what is the opposite of up?"}, {"role": "assistant", "content": "down"}]}
+{"messages": [{"role": "user", "content": "name a fruit"}, {"role": "assistant", "content": "an apple"}]}

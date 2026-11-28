@@ -1,0 +1,79 @@
+# end-to-end test of the command line tools:
+# make a tiny model, train with checkpoints, resume from a checkpoint, evaluate
+#
+# cmake -DMAKE_TINY=<exe> -DTRAINCPP=<exe> -DDATA=<jsonl> -DWORK=<dir> -P cli_test.cmake
+
+foreach (var MAKE_TINY TRAINCPP DATA WORK)
+    if (NOT DEFINED ${var})
+        message(FATAL_ERROR "${var} is not set")
+    endif()
+endforeach()
+
+file(REMOVE_RECURSE "${WORK}")
+file(MAKE_DIRECTORY "${WORK}")
+
+function(run_step name)
+    execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+    if (NOT rc EQUAL 0)
+        message(FATAL_ERROR "${name} failed (${rc})\n${out}\n${err}")
+    endif()
+    set(LAST_OUTPUT "${out}${err}" PARENT_SCOPE)
+endfunction()
+
+function(require_file path)
+    if (NOT EXISTS "${path}")
+        message(FATAL_ERROR "missing ${path}")
+    endif()
+endfunction()
+
+set(MODEL "${WORK}/model.gguf")
+# untied: the tied tiny model predicts its input token with a very large logit
+run_step("make-tiny-model" "${MAKE_TINY}" --out "${MODEL}" --untied)
+require_file("${MODEL}")
+
+set(COMMON --model "${MODEL}" --data "${DATA}" --backend cpu --threads 2 --rank 4 --alpha 8
+           --seq-len 64 --micro-batch 2 --lr 1e-3 --steps 6 --warmup 2 --cache-dir none --quiet)
+
+# full run with checkpoints every 3 steps
+run_step("train" "${TRAINCPP}" train ${COMMON} --out "${WORK}/full.gguf"
+         --save-every 3 --checkpoint-dir "${WORK}/ckpt")
+require_file("${WORK}/full.gguf")
+require_file("${WORK}/full.metrics.jsonl")
+require_file("${WORK}/ckpt/step-3/state.gguf")
+require_file("${WORK}/ckpt/step-3/adapter.gguf")
+
+file(STRINGS "${WORK}/full.metrics.jsonl" metrics)
+list(LENGTH metrics n_metrics)
+if (n_metrics LESS 6)
+    message(FATAL_ERROR "expected a metrics line per step, got ${n_metrics}")
+endif()
+
+# resuming from step 3 gives the same adapter
+run_step("resume" "${TRAINCPP}" train ${COMMON} --out "${WORK}/resumed.gguf" --resume "${WORK}/ckpt/step-3")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${WORK}/full.gguf" "${WORK}/resumed.gguf" RESULT_VARIABLE same)
+if (NOT same EQUAL 0)
+    message(FATAL_ERROR "the resumed run produced a different adapter")
+endif()
+
+# evaluation with and without the adapter
+run_step("eval base" "${TRAINCPP}" eval --model "${MODEL}" --data "${DATA}" --backend cpu --threads 2 --cache-dir none)
+string(REGEX MATCH "loss[ =:]+([0-9.]+)" _ "${LAST_OUTPUT}")
+set(base_loss "${CMAKE_MATCH_1}")
+run_step("eval adapter" "${TRAINCPP}" eval --model "${MODEL}" --data "${DATA}" --adapter "${WORK}/full.gguf"
+         --backend cpu --threads 2 --cache-dir none)
+string(REGEX MATCH "loss[ =:]+([0-9.]+)" _ "${LAST_OUTPUT}")
+set(adapter_loss "${CMAKE_MATCH_1}")
+if (base_loss STREQUAL "" OR adapter_loss STREQUAL "")
+    message(FATAL_ERROR "no loss in the eval output:\n${LAST_OUTPUT}")
+endif()
+message(STATUS "eval loss: base ${base_loss}, adapter ${adapter_loss}")
+if (NOT adapter_loss LESS base_loss)
+    message(FATAL_ERROR "training did not lower the loss (${base_loss} -> ${adapter_loss})")
+endif()
+
+# bad input fails with a message
+execute_process(COMMAND "${TRAINCPP}" train --model "${MODEL}" --data "${WORK}/missing.jsonl" --out "${WORK}/x.gguf"
+                        --backend cpu --steps 1 RESULT_VARIABLE rc ERROR_VARIABLE err OUTPUT_QUIET)
+if (rc EQUAL 0)
+    message(FATAL_ERROR "training on a missing file succeeded")
+endif()
